@@ -2000,3 +2000,82 @@ fn tiles_spawn_background_scan_when_cache_missing() {
         |s| s == "false",
     );
 }
+
+/// Writes a `git` wrapper into a fresh dir that appends each invocation's
+/// arguments to `log` and then runs the real git. Returns the wrapper's dir.
+fn logging_git_dir(label: &str, log: &Path) -> PathBuf {
+    let out = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .expect("failed to locate git");
+    let real_git = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    assert!(!real_git.is_empty(), "git not found on PATH");
+    stub_bin_dir(
+        label,
+        "git",
+        &format!(
+            "echo \"$*\" >> '{}'\nexec '{}' \"$@\"",
+            log.display(),
+            real_git
+        ),
+    )
+}
+
+#[test]
+fn list_reads_projects_from_dot_git_and_resolves_base_once_per_repo() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let server = TestServer::new("gitcount");
+
+    let root = fresh_dir("gitcount");
+    let main_repo = root.join("proj");
+    std::fs::create_dir_all(&main_repo).unwrap();
+    git(&main_repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(main_repo.join("f"), "x").unwrap();
+    git(&main_repo, &["add", "f"]);
+    git_commit(&main_repo, "init");
+    let wt_a = root.join("wt-a");
+    let wt_b = root.join("wt-b");
+    git(
+        &main_repo,
+        &["worktree", "add", "-q", "-b", "a", wt_a.to_str().unwrap()],
+    );
+    git(
+        &main_repo,
+        &["worktree", "add", "-q", "-b", "b", wt_b.to_str().unwrap()],
+    );
+
+    server.new_session("proj", &main_repo, &["sleep", "600"]);
+    server.new_session("proj-a", &wt_a, &["sleep", "600"]);
+    server.new_session("proj-b", &wt_b, &["sleep", "600"]);
+
+    let log = root.join("git.log");
+    let shim = logging_git_dir("gitcount-shim", &log);
+    let path = format!("{}:{}", shim.display(), std::env::var("PATH").unwrap());
+    let out = Command::new(pckr_bin())
+        .args(["list", "--plain"])
+        .env("TMUX_PICKER_SOCKET", &server.socket)
+        .env("PATH", path)
+        .output()
+        .expect("failed to run pckr list");
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for name in ["proj", "proj-a", "proj-b"] {
+        let row = stdout
+            .lines()
+            .find(|l| l.split('\t').next() == Some(name))
+            .unwrap_or_else(|| panic!("no row for {name} in:\n{stdout}"));
+        assert_eq!(row.split('\t').nth(6), Some("proj"), "row: {row}");
+    }
+
+    let calls = std::fs::read_to_string(&log).unwrap_or_default();
+    let common_dir_calls = calls
+        .lines()
+        .filter(|l| l.contains("--git-common-dir"))
+        .count();
+    let base_calls = calls
+        .lines()
+        .filter(|l| l.contains("symbolic-ref") && l.contains("origin/HEAD"))
+        .count();
+    assert_eq!(common_dir_calls, 0, "git calls:\n{calls}");
+    assert_eq!(base_calls, 1, "git calls:\n{calls}");
+}

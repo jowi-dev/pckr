@@ -116,9 +116,13 @@ pub fn now_epoch() -> u64 {
 
 /// Builds the full row list from the current tmux session list, resolving
 /// git branch/project info for each session's path.
+///
+/// The base branch is resolved once per main repo, since every worktree of
+/// a repo shares its refs.
 pub fn build_rows(tmux: &Tmux) -> Vec<SessionRow> {
     let current = tmux.current_session_name();
     let sessions = tmux.list_sessions();
+    let mut bases: HashMap<PathBuf, Option<String>> = HashMap::new();
 
     sessions
         .into_iter()
@@ -139,9 +143,21 @@ pub fn build_rows(tmux: &Tmux) -> Vec<SessionRow> {
                 "-"
             }
             .to_string();
-            let project = gitinfo::project_name(path).unwrap_or_else(|| "-".to_string());
+            let main_repo = gitinfo::main_repo_of(path);
+            let project = main_repo
+                .as_deref()
+                .and_then(Path::file_name)
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "-".to_string());
 
-            let (branch, status) = match gitinfo::branch_status(path) {
+            let base = || {
+                let root = main_repo.clone()?;
+                bases
+                    .entry(root)
+                    .or_insert_with_key(|root| gitinfo::resolve_base(root))
+                    .clone()
+            };
+            let (branch, status) = match gitinfo::branch_status_with_base(path, base) {
                 None => ("-".to_string(), "-".to_string()),
                 Some(bs) => {
                     let branch = if bs.state == MergeState::Detached {

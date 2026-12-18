@@ -112,6 +112,14 @@ pckr computes it. When unset or empty, no line is added and the layout is unchan
 trailing `/.git`, basename. Yields the parent repo name for linked worktrees
 and the repo name for regular checkouts; `-` for non-git/missing paths.
 
+pckr gets the same answer without starting git when it can: it reads
+`<path>/.git` (a directory for a regular checkout, or a `gitdir:` file whose
+target holds a `commondir` file for a linked worktree) and canonicalizes the
+result the way git does. Any other layout falls back to the git command
+above. When listing sessions, pckr also runs `resolve_base` once per main
+repo instead of once per session, because every worktree of a repo shares
+its refs.
+
 ## Kill flow
 
 1. Refuse to kill the current session (silent no-op).
