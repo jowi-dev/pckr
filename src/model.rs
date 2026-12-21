@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::disk;
 use crate::gitinfo::{self, MergeState};
-use crate::tmux::Tmux;
+use crate::tmux::{SessionEntry, Tmux};
 
 /// One row of the session list. Field order mirrors the table columns; the
 /// `--plain` TSV in docs/parity.md uses the same order except `runner`,
@@ -293,6 +293,10 @@ pub fn apply_status(rows: &mut [SessionRow], result: StatusResult) -> bool {
         None => false,
     }
 }
+
+/// Copies the `@picker_*` option fields from `entries` into the rows with
+/// the same session name. Not yet implemented.
+pub fn apply_session_options(_rows: &mut [SessionRow], _entries: &[SessionEntry]) {}
 
 /// Builds the full row list from the current tmux session list, resolving
 /// git branch/project info for each session's path.
@@ -986,5 +990,72 @@ mod tests {
             .collect();
         assert_eq!(results, expected);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn session_entry(name: &str) -> SessionEntry {
+        SessionEntry {
+            name: name.to_string(),
+            path: String::new(),
+            picker_status: String::new(),
+            picker_server: String::new(),
+            picker_runner: String::new(),
+            picker_phase: String::new(),
+            picker_pr: String::new(),
+            picker_last_active: String::new(),
+        }
+    }
+
+    #[test]
+    fn apply_session_options_updates_option_fields_and_keeps_git_fields() {
+        let mut rows = vec![pending_row("a")];
+        rows[0].branch = "feat".to_string();
+        rows[0].status = "unmerged".to_string();
+        let entries = vec![SessionEntry {
+            picker_status: "\u{2753}".to_string(),
+            picker_server: "srv".to_string(),
+            picker_runner: "claude".to_string(),
+            picker_phase: "building".to_string(),
+            picker_pr: "#42".to_string(),
+            picker_last_active: "1700000000".to_string(),
+            ..session_entry("a")
+        }];
+        apply_session_options(&mut rows, &entries);
+        assert_eq!(rows[0].attn, "\u{2753}srv");
+        assert_eq!(rows[0].runner, "claude");
+        assert_eq!(rows[0].phase, "building");
+        assert_eq!(rows[0].pr, "#42");
+        assert_eq!(rows[0].last_active, Some(1_700_000_000));
+        assert_eq!(rows[0].name, "a");
+        assert_eq!(rows[0].idx, 1);
+        assert_eq!(rows[0].marker, '-');
+        assert_eq!(rows[0].display_name, "a");
+        assert_eq!(rows[0].wt, "-");
+        assert_eq!(rows[0].project, "-");
+        assert_eq!(rows[0].branch, "feat");
+        assert_eq!(rows[0].status, "unmerged");
+    }
+
+    #[test]
+    fn apply_session_options_leaves_unmatched_rows_and_ignores_extra_entries() {
+        let mut rows = vec![pending_row("a")];
+        let before = rows.clone();
+        let entries = vec![SessionEntry {
+            picker_runner: "claude".to_string(),
+            ..session_entry("gone")
+        }];
+        apply_session_options(&mut rows, &entries);
+        assert_eq!(rows, before);
+    }
+
+    #[test]
+    fn apply_session_options_empty_status_and_server_yields_dash_attn() {
+        let mut rows = vec![pending_row("a")];
+        rows[0].attn = "stale".to_string();
+        let entries = vec![session_entry("a")];
+        apply_session_options(&mut rows, &entries);
+        assert_eq!(rows[0].attn, "-");
+        assert_eq!(rows[0].runner, "-");
+        assert_eq!(rows[0].phase, "-");
+        assert_eq!(rows[0].last_active, None);
     }
 }
