@@ -2224,3 +2224,112 @@ fn quit_does_not_wait_for_status_workers() {
         |s| s == "true",
     );
 }
+
+// --- refresh hook ---
+
+#[test]
+fn first_frame_does_not_wait_for_refresh_hook() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let server = TestServer::new("hookfirst");
+
+    let dir_session = fresh_dir("hookfirst-session");
+    let dir_host = fresh_dir("hookfirst-host");
+
+    server.new_session("session-a", &dir_session, &["sleep", "600"]);
+    let hook = format!(
+        "sleep 3; tmux -L {} set-option -g @picker_usage hooked-usage",
+        server.socket
+    );
+    server.tmux_ok(&["set-option", "-g", "@picker_refresh_cmd", &hook]);
+
+    let argv = pckr_argv(&server.socket);
+    let argv_ref: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
+    server.new_session("zz-pckr-host", &dir_host, &argv_ref);
+
+    let text = wait_for(
+        Duration::from_millis(1500),
+        || server.capture_pane("zz-pckr-host"),
+        |t| t.contains("TILES —"),
+    );
+    assert!(
+        !text.contains("hooked-usage"),
+        "first frame must not wait for the refresh hook:\n{text}"
+    );
+
+    // No key is sent: the hook's effect must reach the screen on its own.
+    let text = wait_for(
+        DEFAULT_TIMEOUT,
+        || server.capture_pane("zz-pckr-host"),
+        |t| t.contains("hooked-usage"),
+    );
+    assert!(
+        text.contains("hooked-usage"),
+        "refresh hook result must apply without a key press:\n{text}"
+    );
+
+    server.send_literal("zz-pckr-host", "q");
+}
+
+#[test]
+fn refresh_hook_row_options_apply_when_hook_exits() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let server = TestServer::new("hookrow");
+
+    let dir_session = fresh_dir("hookrow-session");
+    let dir_host = fresh_dir("hookrow-host");
+
+    server.new_session("session-a", &dir_session, &["sleep", "600"]);
+    let hook = format!(
+        "sleep 1; tmux -L {} set-option -t session-a @picker_runner hookrunner",
+        server.socket
+    );
+    server.tmux_ok(&["set-option", "-g", "@picker_refresh_cmd", &hook]);
+
+    let argv = pckr_argv(&server.socket);
+    let argv_ref: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
+    server.new_session("zz-pckr-host", &dir_host, &argv_ref);
+
+    enter_flat_view(&server, "zz-pckr-host");
+    let text = wait_for(
+        DEFAULT_TIMEOUT,
+        || server.capture_pane("zz-pckr-host"),
+        |t| {
+            t.lines()
+                .any(|l| l.contains("session-a") && l.contains("hookrunner"))
+        },
+    );
+    assert!(
+        text.lines()
+            .any(|l| l.contains("session-a") && l.contains("hookrunner")),
+        "session-a row must show the runner set by the hook:\n{text}"
+    );
+
+    server.send_literal("zz-pckr-host", "q");
+}
+
+#[test]
+fn list_runs_refresh_hook_before_printing() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let server = TestServer::new("hooklist");
+
+    let dir_session = fresh_dir("hooklist-session");
+    server.new_session("session-a", &dir_session, &["sleep", "600"]);
+    let hook = format!(
+        "tmux -L {} set-option -t session-a @picker_runner listrunner",
+        server.socket
+    );
+    server.tmux_ok(&["set-option", "-g", "@picker_refresh_cmd", &hook]);
+
+    let out = Command::new(pckr_bin())
+        .args(["list", "--plain"])
+        .env("TMUX_PICKER_SOCKET", &server.socket)
+        .output()
+        .expect("failed to run pckr list");
+    assert!(out.status.success(), "pckr list failed: {out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let row = stdout
+        .lines()
+        .find(|l| l.split('\t').next() == Some("session-a"))
+        .unwrap_or_else(|| panic!("no row for session-a in:\n{stdout}"));
+    assert_eq!(row.split('\t').nth(9), Some("listrunner"), "row: {row}");
+}
