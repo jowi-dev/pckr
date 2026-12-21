@@ -244,7 +244,13 @@ ConfirmKill flow described above. Tiles also roll up an active count from
 `@picker_phase` = `working` sessions per project, and mark projects with
 `@picker_phase` = `blocked` sessions with a `[N blocked]` count. Tiles also
 show the project's worktree count and cached disk size, filled by the
-background `pckr disk-scan` (documented in the README).
+background `pckr disk-scan` (documented in the README). In the tiles focus,
+`/` starts a project-name search: each typed printable character appends to
+the search, which matches the project name as a case-insensitive subsequence,
+and only the matching tiles stay visible. `backspace` deletes a character,
+`left`/`right` move between the matches, `enter` opens the selected match and
+clears the search (it does nothing when no tile matches), and `esc` cancels
+the search and selects the project that was selected before `/`.
 
 ## Environment
 

@@ -73,10 +73,21 @@ Tiled view, TILES focus (tile grid):
 | Key | Action |
 |---|---|
 | `h` / `l` / left/right arrows | Move across tiles |
+| `/` | Search projects by name; typed letters narrow the tiles, `enter` opens the selected match, `esc` cancels |
 | `enter` / `j` | Open the selected project's session list |
 | `t` | Switch to flat view |
 | `g` | Jump to root session of the current session, exit |
 | `q` / `esc` | Quit |
+
+Tiled view, TILES search (after `/`):
+
+| Key | Action |
+|---|---|
+| any printable char | Append to the project search (case-insensitive subsequence match on the project name); the selection moves to the first match |
+| `backspace` | Delete last search char; the selection moves to the first match |
+| `left` / `right` | Move between the matching tiles |
+| `enter` | Open the selected match's session list and clear the search. With no match, does nothing |
+| `esc` | Cancel the search, clear it, and select the project that was selected before `/` |
 
 Tiled view, SESSIONS focus (drilled session list):
 
