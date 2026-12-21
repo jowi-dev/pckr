@@ -87,15 +87,17 @@ fn key_from_event(code: KeyCode) -> Option<Key> {
 /// results from background workers. The caller replaces its old receiver
 /// with it, and dropping the old one stops the old workers. The second
 /// receiver, if any, signals when the hook exits. Tile info, disk info, and
-/// usage are read immediately. Disk info only reads the cache, and stale
-/// caches start a background scan that never blocks here.
+/// usage are read immediately. Disk info reads local files only, and runs git
+/// only when a `.git` entry cannot be read. Stale caches start a background
+/// scan that never blocks here.
 fn reload(app: &mut App, tmux: &Tmux) -> (Receiver<StatusResult>, Option<Receiver<()>>) {
     let hook_rx = model::spawn_refresh_hook(tmux);
     let (rows, jobs) = model::build_pending_rows(tmux);
+    let projects = model::projects_of(&jobs);
     let status_rx = model::spawn_status_workers(jobs);
     app.set_rows(rows);
     app.set_tile_info(model::build_tile_info(tmux));
-    app.set_disk_info(model::build_disk_info(tmux, model::now_epoch()));
+    app.set_disk_info(model::build_disk_info(&projects, model::now_epoch()));
     app.set_usage(model::read_usage(tmux));
     (status_rx, hook_rx)
 }
@@ -110,10 +112,11 @@ fn reload(app: &mut App, tmux: &Tmux) -> (Receiver<StatusResult>, Option<Receive
 pub fn run(tmux: &Tmux) -> io::Result<()> {
     let hook_rx = model::spawn_refresh_hook(tmux);
     let (rows, jobs) = model::build_pending_rows(tmux);
+    let projects = model::projects_of(&jobs);
     let status_rx = model::spawn_status_workers(jobs);
     let mut app = App::new(rows);
     app.set_tile_info(model::build_tile_info(tmux));
-    app.set_disk_info(model::build_disk_info(tmux, model::now_epoch()));
+    app.set_disk_info(model::build_disk_info(&projects, model::now_epoch()));
     app.set_usage(model::read_usage(tmux));
 
     install_panic_hook();

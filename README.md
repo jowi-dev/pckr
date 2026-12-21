@@ -107,10 +107,12 @@ unavailable). pckr itself never calls `tm`; the tiled view works fully
 without `tm` on `PATH`.
 
 A fifth line shows the project's disk footprint, for example
-`3 wt  ~1.5M disk 4m ago`: the worktree count from `git worktree list`
-(including worktrees that have no tmux session), then the approximate total
+`3 wt  ~1.5M disk 4m ago`: the worktree count, then the approximate total
 size of all of them, prefixed `~` because `du` counts APFS clones at full
-size, with the age of the measurement. It reads `-` in place of the size
+size, with the age of the measurement. pckr reads the count from the git
+common dir without running git. It equals the number of entries
+`git worktree list` prints, including prunable ones and worktrees that have
+no tmux session. It reads `-` in place of the size
 until the first measurement finishes. A background `pckr disk-scan` process
 does the measuring and caches the result as `pckr-disk-usage` in the
 project's git common dir; the cache is rescanned when it is older than 10

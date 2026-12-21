@@ -533,37 +533,56 @@ pub fn session_projects(tmux: &Tmux) -> Vec<(String, PathBuf)> {
     projects
 }
 
+/// Distinct projects among `jobs`, as `(project name, main repo root)` in
+/// first-job order. The name is the basename of the main repo. Jobs with no
+/// main repo are skipped. This runs no process, so it reads only the jobs.
+pub fn projects_of(jobs: &[StatusJob]) -> Vec<(String, PathBuf)> {
+    let mut projects: Vec<(String, PathBuf)> = Vec::new();
+    for root in jobs.iter().filter_map(|j| j.main_repo.as_ref()) {
+        let Some(name) = root.file_name() else {
+            continue;
+        };
+        let project = name.to_string_lossy().to_string();
+        if !projects.iter().any(|(p, _)| *p == project) {
+            projects.push((project, root.clone()));
+        }
+    }
+    projects
+}
+
 /// Disk info for one project tile.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ProjectDisk {
     /// Number of git worktrees of the project, including ones with no tmux
-    /// session; `None` when git could not list them.
+    /// session; `None` when the git common dir could not be found.
     pub worktrees: Option<usize>,
     /// Cached disk measurement across all worktrees; `None` before the first
     /// measurement finishes.
     pub usage: Option<disk::DiskUsage>,
 }
 
-/// Builds per-project disk info for every project with a session.
+/// Builds per-project disk info for each `(project, main repo root)` in
+/// `projects`, as `projects_of` returns them.
 ///
-/// Only cheap local git calls and a cache file read run here. The disk walk
-/// runs in a detached `pckr disk-scan` process (started when the cache is
-/// missing or stale), and its result shows on a later list build.
-pub fn build_disk_info(tmux: &Tmux, now: u64) -> HashMap<String, ProjectDisk> {
+/// For regular checkouts and linked worktrees this starts no git process: the
+/// common dir comes from the `.git` entry, and the worktree count comes from
+/// files in the common dir. Git runs only when `disk::common_dir` falls back to
+/// `git rev-parse`. The disk walk runs in a detached `pckr disk-scan` process
+/// (started when the cache is missing or stale), and its result shows on a
+/// later list build.
+pub fn build_disk_info(projects: &[(String, PathBuf)], now: u64) -> HashMap<String, ProjectDisk> {
     let mut info = HashMap::new();
-    for (project, root) in session_projects(tmux) {
-        let worktrees = match disk::worktree_paths(&root).len() {
-            0 => None,
-            n => Some(n),
-        };
+    for (project, root) in projects {
+        let common = disk::common_dir(root);
+        let worktrees = common.as_deref().map(disk::worktree_count);
         let mut usage = None;
-        if let Some(common_dir) = disk::common_dir(&root) {
+        if let Some(common_dir) = common {
             usage = disk::read_cache(&common_dir);
             if disk::needs_scan(usage, now) {
-                disk::spawn_scan(&root, &common_dir);
+                disk::spawn_scan(root, &common_dir);
             }
         }
-        info.insert(project, ProjectDisk { worktrees, usage });
+        info.insert(project.clone(), ProjectDisk { worktrees, usage });
     }
     info
 }
@@ -1094,5 +1113,27 @@ mod tests {
         assert_eq!(rows[0].runner, "-");
         assert_eq!(rows[0].phase, "-");
         assert_eq!(rows[0].last_active, None);
+    }
+
+    #[test]
+    fn projects_of_jobs_dedupes_by_project_in_first_order() {
+        let job = |name: &str, main_repo: Option<&str>| StatusJob {
+            name: name.to_string(),
+            path: PathBuf::from(format!("/wt/{name}")),
+            main_repo: main_repo.map(PathBuf::from),
+        };
+        let jobs = vec![
+            job("a1", Some("/r/alpha")),
+            job("b1", Some("/r/beta")),
+            job("none", None),
+            job("a2", Some("/r/alpha")),
+        ];
+        assert_eq!(
+            projects_of(&jobs),
+            vec![
+                ("alpha".to_string(), PathBuf::from("/r/alpha")),
+                ("beta".to_string(), PathBuf::from("/r/beta")),
+            ]
+        );
     }
 }

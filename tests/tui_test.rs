@@ -2083,6 +2083,49 @@ fn list_reads_projects_from_dot_git_and_resolves_base_once_per_repo() {
     assert_eq!(base_calls, 1, "git calls:\n{calls}");
 }
 
+#[test]
+fn tiles_build_disk_info_without_running_git() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (server, main) = disk_fixture("disk-nogit");
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    // Fresh cache: no background `pckr disk-scan` starts, and that process
+    // would log its own git calls.
+    std::fs::write(main.join(".git/pckr-disk-usage"), format!("{now} 1536\n")).unwrap();
+
+    let log_dir = fresh_dir("disk-nogit-log");
+    let log = log_dir.join("git.log");
+    let shim = logging_git_dir("disk-nogit-shim", &log);
+    // The host session is a plain checkout so `gitinfo::main_repo_of` reads its
+    // `.git` directory instead of running `git rev-parse --git-common-dir`.
+    let host = fresh_dir("disk-nogit-host");
+    git(&host, &["init", "-q", "-b", "main"]);
+    // The host checkout is a project too. A fresh cache keeps its tile from
+    // starting a scan, which would run `git worktree list` through the shim.
+    std::fs::write(host.join(".git/pckr-disk-usage"), format!("{now} 1\n")).unwrap();
+    let argv = pckr_argv_with_stub(&server.socket, &shim);
+    let argv_ref: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
+    server.new_session("zz-pckr-host", &host, &argv_ref);
+
+    wait_for(
+        DEFAULT_TIMEOUT,
+        || server.capture_pane("zz-pckr-host"),
+        |t| t.contains("TILES —") && t.contains("2 wt  ~1.5M disk"),
+    );
+
+    let calls = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        !calls.lines().any(|l| l.contains("worktree list")),
+        "git calls:\n{calls}"
+    );
+    assert!(
+        !calls.lines().any(|l| l.contains("--git-common-dir")),
+        "git calls:\n{calls}"
+    );
+}
+
 /// Writes a `git` wrapper into a fresh dir that sleeps `secs` seconds when
 /// any argument is `merge-base`, then runs the real git with all arguments.
 fn slow_merge_base_git_dir(label: &str, secs: u32) -> PathBuf {
