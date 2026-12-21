@@ -72,7 +72,8 @@ pub fn main_repo_of(path: &Path) -> Option<PathBuf> {
     strip_dot_git(PathBuf::from(common_dir))
 }
 
-/// Finds the main repo by reading `<path>/.git` without running git.
+/// Finds the git common dir of the checkout at `path` by reading `<path>/.git`
+/// without running git.
 ///
 /// - `.git` is a directory: `path` is a regular checkout's top level, and the
 ///   common dir is that `.git` directory.
@@ -84,7 +85,7 @@ pub fn main_repo_of(path: &Path) -> Option<PathBuf> {
 /// no `commondir` file, as submodules have), so the caller can ask git. The
 /// result is canonicalized because git resolves symlinks in the paths it
 /// reports, and both paths must agree.
-fn read_main_repo(path: &Path) -> Option<PathBuf> {
+pub fn read_common_dir(path: &Path) -> Option<PathBuf> {
     let dot_git = path.join(".git");
     let common_dir = if dot_git.is_dir() {
         dot_git
@@ -95,7 +96,13 @@ fn read_main_repo(path: &Path) -> Option<PathBuf> {
         let commondir = std::fs::read_to_string(gitdir.join("commondir")).ok()?;
         gitdir.join(commondir.trim())
     };
-    strip_dot_git(common_dir.canonicalize().ok()?)
+    common_dir.canonicalize().ok()
+}
+
+/// The main repo path for the checkout at `path`, read from its `.git` entry
+/// (see `read_common_dir`).
+fn read_main_repo(path: &Path) -> Option<PathBuf> {
+    strip_dot_git(read_common_dir(path)?)
 }
 
 /// Turns a git common dir into the main repo path: `<repo>/.git` becomes

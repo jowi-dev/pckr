@@ -5,7 +5,9 @@
 //! inside the project's git common dir, so a list build never waits on a disk
 //! walk. Most helpers are pure (parsing, formatting); the I/O helpers
 //! (`common_dir`, `worktree_paths`, `measure`, the cache read/write, and
-//! `scan`) shell out to git and du or touch the cache file.
+//! `scan`) shell out to git and du or touch the cache file. `worktree_count`
+//! reads the filesystem, and `common_dir` reads `.git` files before falling
+//! back to git.
 
 use std::fs::OpenOptions;
 use std::os::unix::process::CommandExt;
@@ -119,12 +121,42 @@ pub fn disk_line(worktrees: Option<usize>, usage: Option<DiskUsage>, now: u64) -
 
 /// Absolute git common dir of the project containing `path`; `None` when
 /// `path` is not in a git repo.
+///
+/// Reads the `.git` entry at `path` when it can (see
+/// `crate::gitinfo::read_common_dir`). Otherwise it runs
+/// `git rev-parse --git-common-dir`.
 pub fn common_dir(path: &Path) -> Option<PathBuf> {
+    if let Some(dir) = crate::gitinfo::read_common_dir(path) {
+        return Some(dir);
+    }
     let out = run_git_ok(
         path,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     )?;
     (!out.is_empty()).then(|| PathBuf::from(out))
+}
+
+/// Number of worktrees of the project whose git common dir is `common_dir`:
+/// the main checkout (1) plus each entry in `<common_dir>/worktrees/` that has
+/// a non-empty `gitdir` file. A missing `worktrees` dir means no linked
+/// worktrees.
+///
+/// This matches the entries `git worktree list` prints, including prunable
+/// ones (their worktree directory is gone but their admin entry remains).
+/// Git skips entries whose `gitdir` file is missing or empty, and this does
+/// too.
+// No non-test caller yet: `model.rs` still counts with `worktree_paths`.
+#[allow(dead_code)]
+pub fn worktree_count(common_dir: &Path) -> usize {
+    let linked = std::fs::read_dir(common_dir.join("worktrees"))
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|e| std::fs::read(e.path().join("gitdir")).is_ok_and(|b| !b.is_empty()))
+                .count()
+        })
+        .unwrap_or(0);
+    1 + linked
 }
 
 /// Every worktree path of the project containing `path`; empty on failure.
@@ -357,5 +389,144 @@ worktree /repo.git\nbare\n";
             disk_line(Some(12), Some(u), 1000),
             "12 wt  ~136G disk 4m ago"
         );
+    }
+
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// A scratch directory under the temp dir, removed on drop (also on panic).
+    struct ScratchDir {
+        path: PathBuf,
+    }
+
+    impl ScratchDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+            let path = std::env::temp_dir()
+                .join(format!("pckr-disk-unit-{label}-{}-{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            ScratchDir { path }
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    /// Runs git with an explicit identity and no signing; panics on failure.
+    fn git_ok(dir: &Path, args: &[&str]) {
+        let output = Command::new("git")
+            .args([
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// Number of worktrees git lists, counting prunable ones.
+    fn git_worktree_count(dir: &Path) -> usize {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["worktree", "list", "--porcelain"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter(|l| l.starts_with("worktree "))
+            .count()
+    }
+
+    /// A repo with one commit, so `git worktree add` works.
+    fn repo_with_commit(scratch: &ScratchDir) -> PathBuf {
+        let repo = scratch.path.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_ok(&repo, &["init", "-q"]);
+        git_ok(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        repo
+    }
+
+    #[test]
+    fn worktree_count_without_linked_worktrees() {
+        let scratch = ScratchDir::new("count-plain");
+        let repo = repo_with_commit(&scratch);
+
+        let count = worktree_count(&common_dir(&repo).unwrap());
+        assert_eq!(count, 1);
+        assert_eq!(count, git_worktree_count(&repo));
+    }
+
+    #[test]
+    fn worktree_count_with_two_linked_worktrees() {
+        let scratch = ScratchDir::new("count-linked");
+        let repo = repo_with_commit(&scratch);
+        let wt_a = scratch.path.join("wt-a");
+        let wt_b = scratch.path.join("wt-b");
+        git_ok(
+            &repo,
+            &["worktree", "add", "-q", "-b", "a", wt_a.to_str().unwrap()],
+        );
+        git_ok(
+            &repo,
+            &["worktree", "add", "-q", "-b", "b", wt_b.to_str().unwrap()],
+        );
+
+        let common = common_dir(&repo).unwrap();
+        assert_eq!(worktree_count(&common), 3);
+        assert_eq!(worktree_count(&common), git_worktree_count(&repo));
+
+        // Removing the directory leaves git's admin entry behind, which git
+        // lists as prunable. The count must still include it.
+        std::fs::remove_dir_all(&wt_a).unwrap();
+        assert_eq!(worktree_count(&common), 3);
+        assert_eq!(worktree_count(&common), git_worktree_count(&repo));
+    }
+
+    #[test]
+    fn common_dir_reads_dot_git_for_checkout_and_linked_worktree() {
+        let scratch = ScratchDir::new("common-dir");
+        let repo = repo_with_commit(&scratch);
+        let wt = scratch.path.join("wt");
+        git_ok(
+            &repo,
+            &["worktree", "add", "-q", "-b", "c", wt.to_str().unwrap()],
+        );
+
+        let expected = repo.join(".git").canonicalize().unwrap();
+        assert_eq!(common_dir(&repo), Some(expected.clone()));
+        assert_eq!(common_dir(&wt), Some(expected));
+    }
+
+    #[test]
+    fn worktree_count_skips_entries_without_gitdir() {
+        let scratch = ScratchDir::new("count-gitdir");
+        let common = scratch.path.join(".git");
+        let worktrees = common.join("worktrees");
+        std::fs::create_dir_all(worktrees.join("a")).unwrap();
+        std::fs::write(worktrees.join("a/gitdir"), "/x/.git\n").unwrap();
+        // No gitdir file at all.
+        std::fs::create_dir_all(worktrees.join("b")).unwrap();
+        // A gitdir file with no content.
+        std::fs::create_dir_all(worktrees.join("c")).unwrap();
+        std::fs::write(worktrees.join("c/gitdir"), "").unwrap();
+
+        assert_eq!(worktree_count(&common), 2);
     }
 }
