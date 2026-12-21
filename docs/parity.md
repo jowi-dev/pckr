@@ -172,6 +172,17 @@ root session name from the main checkout's dirname basename with dots
 mapped to dashes (matching tm's session naming). `jump-root` switches the
 client to that session and never aborts the caller.
 
+## Background git status
+
+The TUI draws rows before git status is known. BRANCH and STATUS show `…`
+until that session's result arrives. Tile unmerged counts include only rows
+whose status is known. Results come from parallel workers and are applied by
+session name, so a result for a session removed by a kill is dropped.
+Quitting does not wait for workers. `pckr list` waits for every result and
+its output is unchanged, but it computes them on the same parallel workers.
+This is a deliberate divergence from the bash picker, which blocked on every
+git check before drawing.
+
 ## TUI behavior (modal)
 
 - NORMAL mode (flat view, one `t` from launch): status line

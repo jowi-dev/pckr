@@ -178,8 +178,6 @@ impl App {
     /// Fills in BRANCH and STATUS for the row named `result.name`. Results
     /// for sessions no longer in the list are dropped. Selection, mode,
     /// filter, and view are untouched.
-    // ui.rs wires this up next.
-    #[allow(dead_code)]
     pub fn apply_status(&mut self, result: StatusResult) {
         model::apply_status(&mut self.rows, result);
     }
