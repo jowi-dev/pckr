@@ -81,12 +81,18 @@ user option `@picker_refresh_cmd`; if non-empty, run it via `sh -c`,
 discarding output and errors. devtools sets it to invoke
 `phoenix-picker-server.sh detect`. pckr knows nothing about phoenix.
 
+`pckr list` runs the hook and waits for it to exit before it builds the list.
+The TUI starts the hook in the background at the same time as the first list
+build (and at each refresh). It draws without waiting. When the hook exits,
+the TUI re-reads the per-session `@picker_*` options and `@picker_usage` and
+applies them. BRANCH and STATUS already computed are kept.
+
 ### Usage line (plugin display contract — NEW, outside the bash picker)
 
-At every list build, AFTER the refresh hook runs, read the tmux GLOBAL user
-option `@picker_usage`. If non-empty, the TUI renders it verbatim on its own
-line directly under the help line, in every view, in a single style (cyan).
-pckr never parses, thresholds, or recolors the value; a writer script outside
+At every list build, read the tmux GLOBAL user option `@picker_usage`. The
+TUI reads it again when the refresh hook exits. If non-empty, the TUI renders
+it verbatim on its own line directly under the help line, in every view, in
+a single style (cyan). pckr never parses, thresholds, or recolors the value; a writer script outside
 pckr computes it. When unset or empty, no line is added and the layout is unchanged.
 `pckr list` output is unaffected.
 
@@ -220,8 +226,10 @@ git check before drawing.
 - The filter persists when returning to NORMAL (digits then index into the
   filtered rows), matching the bash/fzf behavior.
 - Selection clamps into range after refresh/filter changes.
-- List refresh re-runs the refresh hook + full list build (matching fzf
-  `reload($SELF list)` behavior after kill), then re-reads `@picker_usage`.
+- List refresh starts the refresh hook in the background and rebuilds the
+  list (matching fzf `reload($SELF list)` behavior after kill). When the hook
+  exits, the TUI re-reads the per-session `@picker_*` options and
+  `@picker_usage`.
 
 ### Tiled view (additive, outside parity scope)
 
