@@ -2,11 +2,12 @@
 //! effect mapping described in docs/parity.md, "TUI behavior (modal)".
 //!
 //! This module knows nothing about tmux or the terminal; it operates on
-//! `SessionRow`s already built by `model::build_rows` and reports intent via
+//! `SessionRow`s from `model::build_pending_rows` (BRANCH and STATUS start as
+//! `model::PENDING` and are filled in later by `App::apply_status`) and reports intent via
 //! `Effect`, so it's unit-testable without a real tmux server or terminal.
 
 use crate::kill_safety::KillTier;
-use crate::model::{ProjectDisk, SessionRow, TileFields};
+use crate::model::{self, ProjectDisk, SessionRow, StatusResult, TileFields};
 
 /// Editing mode. Mirrors the two-mode contract from parity.md.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,6 +173,13 @@ impl App {
 
     pub fn rows(&self) -> &[SessionRow] {
         &self.rows
+    }
+
+    /// Fills in BRANCH and STATUS for the row named `result.name`. Results
+    /// for sessions no longer in the list are dropped. Selection, mode,
+    /// filter, and view are untouched.
+    pub fn apply_status(&mut self, result: StatusResult) {
+        model::apply_status(&mut self.rows, result);
     }
 
     pub fn selected(&self) -> usize {
@@ -612,6 +620,7 @@ pub enum Key {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::PENDING;
 
     fn row(name: &str) -> SessionRow {
         SessionRow {
@@ -1291,5 +1300,43 @@ mod tests {
         assert_eq!(app.status_message(), Some("boom"));
         app.handle_key(Key::Char('j'));
         assert!(app.status_message().is_none());
+    }
+
+    // --- background status results ---
+
+    #[test]
+    fn app_apply_status_fills_pending_row() {
+        let mut app = App::new(vec![row_with("a1", "proj-a", PENDING, "-")]);
+        app.apply_status(StatusResult {
+            name: "a1".to_string(),
+            branch: "feat".to_string(),
+            status: "merged".to_string(),
+        });
+        assert_eq!(app.rows()[0].branch, "feat");
+        assert_eq!(app.rows()[0].status, "merged");
+    }
+
+    #[test]
+    fn app_apply_status_unknown_name_leaves_rows_unchanged() {
+        let mut app = App::new(vec![row_with("a1", "proj-a", PENDING, "-")]);
+        let before = app.rows().to_vec();
+        app.apply_status(StatusResult {
+            name: "gone".to_string(),
+            branch: "feat".to_string(),
+            status: "merged".to_string(),
+        });
+        assert_eq!(app.rows(), before.as_slice());
+    }
+
+    #[test]
+    fn tile_unmerged_count_ignores_pending_until_result_arrives() {
+        let mut app = App::new(vec![row_with("a1", "proj-a", PENDING, "-")]);
+        assert_eq!(app.tiles()[0].unmerged_count, 0);
+        app.apply_status(StatusResult {
+            name: "a1".to_string(),
+            branch: "feat".to_string(),
+            status: "unmerged".to_string(),
+        });
+        assert_eq!(app.tiles()[0].unmerged_count, 1);
     }
 }

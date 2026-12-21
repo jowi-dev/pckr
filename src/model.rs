@@ -1,11 +1,11 @@
 //! Session row model: turns raw tmux + git data into the 11-field row shape
 //! described in docs/parity.md.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -114,17 +114,40 @@ pub fn now_epoch() -> u64 {
         .unwrap_or(0)
 }
 
-/// Builds the full row list from the current tmux session list, resolving
-/// git branch/project info for each session's path.
+/// Placeholder for the BRANCH and STATUS cells of a session whose git
+/// status has not been computed yet. `apply_status` replaces it.
+pub const PENDING: &str = "…";
+
+/// One session whose branch and merge status still need computing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusJob {
+    /// Session name; matches `SessionRow::name`.
+    pub name: String,
+    pub path: PathBuf,
+    /// Main repo of `path`, used to share one base-branch lookup per repo.
+    pub main_repo: Option<PathBuf>,
+}
+
+/// Computed BRANCH and STATUS cell values for the session named `name`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusResult {
+    pub name: String,
+    pub branch: String,
+    pub status: String,
+}
+
+/// Builds the row list from tmux data and local file reads only. BRANCH and
+/// STATUS are `PENDING`.
 ///
-/// The base branch is resolved once per main repo, since every worktree of
-/// a repo shares its refs.
-pub fn build_rows(tmux: &Tmux) -> Vec<SessionRow> {
+/// This starts no `git` process, so it returns fast. It returns one
+/// `StatusJob` per row; pass them to `spawn_status_workers` to fill in the
+/// pending cells.
+pub fn build_pending_rows(tmux: &Tmux) -> (Vec<SessionRow>, Vec<StatusJob>) {
     let current = tmux.current_session_name();
     let sessions = tmux.list_sessions();
-    let mut bases: HashMap<PathBuf, Option<String>> = HashMap::new();
+    let mut jobs = Vec::with_capacity(sessions.len());
 
-    sessions
+    let rows = sessions
         .into_iter()
         .enumerate()
         .map(|(i, s)| {
@@ -149,33 +172,13 @@ pub fn build_rows(tmux: &Tmux) -> Vec<SessionRow> {
                 .and_then(Path::file_name)
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| "-".to_string());
-
-            let base = || {
-                let root = main_repo.clone()?;
-                bases
-                    .entry(root)
-                    .or_insert_with_key(|root| gitinfo::resolve_base(root))
-                    .clone()
-            };
-            let (branch, status) = match gitinfo::branch_status_with_base(path, base) {
-                None => ("-".to_string(), "-".to_string()),
-                Some(bs) => {
-                    let branch = if bs.state == MergeState::Detached {
-                        "-".to_string()
-                    } else {
-                        bs.branch
-                    };
-                    let status = match bs.state {
-                        MergeState::Merged => "merged",
-                        MergeState::Unmerged => "unmerged",
-                        MergeState::Detached => "detached",
-                    }
-                    .to_string();
-                    (branch, status)
-                }
-            };
-
             let phase = phase_string(&s.picker_phase);
+
+            jobs.push(StatusJob {
+                name: s.name.clone(),
+                path: path.to_path_buf(),
+                main_repo,
+            });
 
             SessionRow {
                 name: s.name.clone(),
@@ -187,13 +190,122 @@ pub fn build_rows(tmux: &Tmux) -> Vec<SessionRow> {
                 phase,
                 wt,
                 project,
-                branch,
-                status,
+                branch: PENDING.to_string(),
+                status: PENDING.to_string(),
                 pr: s.picker_pr,
                 last_active: parse_epoch(&s.picker_last_active),
             }
         })
-        .collect()
+        .collect();
+    (rows, jobs)
+}
+
+/// Turns the git branch status of `path` into the (BRANCH, STATUS) cells.
+/// `base` supplies the base branch and runs only when the worktree is on a
+/// branch.
+fn status_cells(path: &Path, base: impl FnOnce() -> Option<String>) -> (String, String) {
+    match gitinfo::branch_status_with_base(path, base) {
+        None => ("-".to_string(), "-".to_string()),
+        Some(bs) => {
+            let branch = if bs.state == MergeState::Detached {
+                "-".to_string()
+            } else {
+                bs.branch
+            };
+            let status = match bs.state {
+                MergeState::Merged => "merged",
+                MergeState::Unmerged => "unmerged",
+                MergeState::Detached => "detached",
+            }
+            .to_string();
+            (branch, status)
+        }
+    }
+}
+
+/// Most worker threads `spawn_status_workers` starts.
+const MAX_STATUS_WORKERS: usize = 8;
+
+/// Computes branch and merge status for `jobs` on a small pool of threads
+/// and sends one `StatusResult` per job on the returned channel.
+///
+/// The base branch is resolved at most once per main repo across all
+/// workers, since every worktree of a repo shares its refs. A worker stops
+/// as soon as a send fails, so dropping the receiver cancels the remaining
+/// jobs. The threads are never joined. With no jobs, the channel is already
+/// disconnected.
+pub fn spawn_status_workers(jobs: Vec<StatusJob>) -> mpsc::Receiver<StatusResult> {
+    let (tx, rx) = mpsc::channel();
+    if jobs.is_empty() {
+        return rx;
+    }
+
+    let mut bases: HashMap<PathBuf, Arc<OnceLock<Option<String>>>> = HashMap::new();
+    for root in jobs.iter().filter_map(|j| j.main_repo.as_ref()) {
+        bases.entry(root.clone()).or_default();
+    }
+    let bases = Arc::new(bases);
+
+    let parallelism = thread::available_parallelism().map_or(1, |n| n.get());
+    let workers = jobs.len().min(parallelism).clamp(1, MAX_STATUS_WORKERS);
+    let queue = Arc::new(Mutex::new(VecDeque::from(jobs)));
+
+    for _ in 0..workers {
+        let tx = tx.clone();
+        let queue = Arc::clone(&queue);
+        let bases = Arc::clone(&bases);
+        thread::spawn(move || loop {
+            let job = match queue.lock() {
+                Ok(mut q) => q.pop_front(),
+                Err(_) => None,
+            };
+            let Some(job) = job else { break };
+            let (branch, status) = status_cells(&job.path, || {
+                let root = job.main_repo.as_ref()?;
+                bases
+                    .get(root)?
+                    .get_or_init(|| gitinfo::resolve_base(root))
+                    .clone()
+            });
+            let result = StatusResult {
+                name: job.name,
+                branch,
+                status,
+            };
+            if tx.send(result).is_err() {
+                break;
+            }
+        });
+    }
+    rx
+}
+
+/// Sets BRANCH and STATUS on the row named `result.name`. Returns false and
+/// changes nothing when no row has that name, for example after the session
+/// was killed while its status was computing.
+pub fn apply_status(rows: &mut [SessionRow], result: StatusResult) -> bool {
+    match rows.iter_mut().find(|r| r.name == result.name) {
+        Some(row) => {
+            row.branch = result.branch;
+            row.status = result.status;
+            true
+        }
+        None => false,
+    }
+}
+
+/// Builds the full row list from the current tmux session list, resolving
+/// git branch/project info for each session's path.
+///
+/// Blocks until every session's git status is computed. It runs
+/// `build_pending_rows`, then `spawn_status_workers`, then applies each
+/// result. The TUI uses the two steps separately to draw before git is done.
+pub fn build_rows(tmux: &Tmux) -> Vec<SessionRow> {
+    let (mut rows, jobs) = build_pending_rows(tmux);
+    for result in spawn_status_workers(jobs) {
+        apply_status(&mut rows, result);
+    }
+    rows
 }
 
 /// Reads the global `@picker_refresh_cmd` tmux option and, if non-empty,
@@ -789,5 +901,90 @@ mod tests {
     #[test]
     fn parse_epoch_parses_valid_with_whitespace() {
         assert_eq!(parse_epoch(" 1700000000 "), Some(1_700_000_000));
+    }
+
+    fn pending_row(name: &str) -> SessionRow {
+        SessionRow {
+            name: name.to_string(),
+            idx: 1,
+            marker: '-',
+            display_name: name.to_string(),
+            attn: "-".to_string(),
+            runner: "-".to_string(),
+            phase: "-".to_string(),
+            wt: "-".to_string(),
+            project: "-".to_string(),
+            branch: PENDING.to_string(),
+            status: PENDING.to_string(),
+            pr: String::new(),
+            last_active: None,
+        }
+    }
+
+    #[test]
+    fn apply_status_sets_matching_row_only() {
+        let mut rows = vec![pending_row("a"), pending_row("b")];
+        let applied = apply_status(
+            &mut rows,
+            StatusResult {
+                name: "b".to_string(),
+                branch: "feat".to_string(),
+                status: "unmerged".to_string(),
+            },
+        );
+        assert!(applied);
+        assert_eq!(rows[0].branch, PENDING);
+        assert_eq!(rows[0].status, PENDING);
+        assert_eq!(rows[1].branch, "feat");
+        assert_eq!(rows[1].status, "unmerged");
+    }
+
+    #[test]
+    fn apply_status_unknown_name_changes_nothing() {
+        let mut rows = vec![pending_row("a")];
+        let before = rows.clone();
+        let applied = apply_status(
+            &mut rows,
+            StatusResult {
+                name: "gone".to_string(),
+                branch: "x".to_string(),
+                status: "merged".to_string(),
+            },
+        );
+        assert!(!applied);
+        assert_eq!(rows, before);
+    }
+
+    #[test]
+    fn spawn_status_workers_no_jobs_is_disconnected() {
+        let rx = spawn_status_workers(vec![]);
+        assert!(rx.recv().is_err());
+    }
+
+    #[test]
+    fn spawn_status_workers_non_git_dirs_yield_dash_results() {
+        let base = std::env::temp_dir().join(format!("pckr-model-test-{}", std::process::id()));
+        let mut jobs = Vec::new();
+        for i in 0..5 {
+            let dir = base.join(format!("s{i}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            jobs.push(StatusJob {
+                name: format!("s{i}"),
+                path: dir,
+                main_repo: None,
+            });
+        }
+        let rx = spawn_status_workers(jobs);
+        let mut results: Vec<StatusResult> = rx.iter().collect();
+        results.sort_by(|a, b| a.name.cmp(&b.name));
+        let expected: Vec<StatusResult> = (0..5)
+            .map(|i| StatusResult {
+                name: format!("s{i}"),
+                branch: "-".to_string(),
+                status: "-".to_string(),
+            })
+            .collect();
+        assert_eq!(results, expected);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

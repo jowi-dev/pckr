@@ -40,7 +40,8 @@ command in the tiled view (see Plugin contract below).
 ## Keys
 
 pckr launches into the tiled view (see [Tiled view](#tiled-view)); `t`
-switches to the flat list below and back.
+switches to the flat list below and back. pckr draws immediately; BRANCH and
+STATUS show `…` until each session's git status arrives.
 
 NORMAL mode (flat view):
 

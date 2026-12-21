@@ -1001,9 +1001,12 @@ fn kill_removes_session_worktree_directory_and_worktree_registration_when_tier_i
         !sessions.contains(&"wt-target".to_string()),
         "wt-target session must be gone after kill; sessions: {sessions:?}"
     );
-    assert!(
-        !worktree_dir.exists(),
-        "worktree directory must be removed after kill"
+    // pckr kills the tmux session before it runs `git worktree remove`, so
+    // the directory can outlive the session by a moment.
+    wait_for(
+        DEFAULT_TIMEOUT,
+        || worktree_dir.exists().to_string(),
+        |exists| exists == "false",
     );
 
     let worktree_list =
@@ -2078,4 +2081,146 @@ fn list_reads_projects_from_dot_git_and_resolves_base_once_per_repo() {
         .count();
     assert_eq!(common_dir_calls, 0, "git calls:\n{calls}");
     assert_eq!(base_calls, 1, "git calls:\n{calls}");
+}
+
+/// Writes a `git` wrapper into a fresh dir that sleeps `secs` seconds when
+/// any argument is `merge-base`, then runs the real git with all arguments.
+fn slow_merge_base_git_dir(label: &str, secs: u32) -> PathBuf {
+    let out = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .expect("failed to locate git");
+    let real_git = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    assert!(!real_git.is_empty(), "git not found on PATH");
+    stub_bin_dir(
+        label,
+        "git",
+        &format!(
+            "for a in \"$@\"; do\n  if [ \"$a\" = merge-base ]; then sleep {secs}; fi\ndone\nexec '{real_git}' \"$@\""
+        ),
+    )
+}
+
+/// Like `pckr_argv_with_stub`, and also writes pckr's exit code to
+/// `marker_path` once it exits.
+fn pckr_argv_with_stub_and_exit_marker(
+    socket: &str,
+    stub_dir: &Path,
+    marker_path: &Path,
+) -> [String; 3] {
+    let current_path = std::env::var("PATH").unwrap_or_default();
+    [
+        "sh".to_string(),
+        "-c".to_string(),
+        format!(
+            "TMUX_PICKER_SOCKET={socket} PATH={}:{current_path} {}; echo $? > {}",
+            stub_dir.display(),
+            pckr_bin(),
+            marker_path.display()
+        ),
+    ]
+}
+
+/// One repo `proj-slow` with a `main` commit and a linked worktree on branch
+/// `feat` that has one extra commit, so its merge check runs `merge-base`.
+/// Sessions `proj-slow` and `proj-slow-feat` are rooted in them. Returns the
+/// server and a fresh dir for the pckr host session.
+fn slow_status_fixture(label: &str) -> (TestServer, PathBuf) {
+    let server = TestServer::new(label);
+    let root = fresh_dir(label);
+    let repo = root.join("proj-slow");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("f"), "x").unwrap();
+    git(&repo, &["add", "f"]);
+    git_commit(&repo, "init");
+    let wt = root.join("wt-feat");
+    git(
+        &repo,
+        &["worktree", "add", "-q", "-b", "feat", wt.to_str().unwrap()],
+    );
+    std::fs::write(wt.join("g"), "y").unwrap();
+    git(&wt, &["add", "g"]);
+    git_commit(&wt, "feat work");
+
+    server.new_session("proj-slow", &repo, &["sleep", "600"]);
+    server.new_session("proj-slow-feat", &wt, &["sleep", "600"]);
+    (server, fresh_dir(&format!("{label}-host")))
+}
+
+fn feat_row(text: &str) -> String {
+    text.lines()
+        .find(|l| l.contains("proj-slow-feat"))
+        .unwrap_or("")
+        .to_string()
+}
+
+#[test]
+fn tiles_render_before_merge_check_finishes() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (server, host) = slow_status_fixture("slowtiles");
+    let stub = slow_merge_base_git_dir("slowtiles-git", 30);
+    let argv = pckr_argv_with_stub(&server.socket, &stub);
+    let argv_ref: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
+    server.new_session("zz-pckr-host", &host, &argv_ref);
+
+    wait_for(
+        Duration::from_secs(3),
+        || server.capture_pane("zz-pckr-host"),
+        |t| t.contains("TILES —") && t.contains("proj-slow"),
+    );
+
+    server.send_literal("zz-pckr-host", "t");
+    let text = wait_for(
+        DEFAULT_TIMEOUT,
+        || server.capture_pane("zz-pckr-host"),
+        |t| t.contains("NORMAL — enter:switch") && t.contains("proj-slow-feat"),
+    );
+    let row = feat_row(&text);
+    assert!(row.contains('…'), "feat row should be pending:\n{text}");
+
+    server.send_key("zz-pckr-host", "q");
+}
+
+#[test]
+fn rows_fill_in_when_status_arrives() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (server, host) = slow_status_fixture("fillin");
+    let stub = slow_merge_base_git_dir("fillin-git", 2);
+    let argv = pckr_argv_with_stub(&server.socket, &stub);
+    let argv_ref: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
+    server.new_session("zz-pckr-host", &host, &argv_ref);
+
+    enter_flat_view(&server, "zz-pckr-host");
+    let text = wait_for(
+        DEFAULT_TIMEOUT,
+        || server.capture_pane("zz-pckr-host"),
+        |t| feat_row(t).contains("unmerged") && !t.contains('…'),
+    );
+    assert!(feat_row(&text).contains("unmerged"), "{text}");
+
+    server.send_key("zz-pckr-host", "q");
+}
+
+#[test]
+fn quit_does_not_wait_for_status_workers() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (server, host) = slow_status_fixture("quitfast");
+    let stub = slow_merge_base_git_dir("quitfast-git", 30);
+    let marker = fresh_dir("quitfast-marker").join("exit");
+    let argv = pckr_argv_with_stub_and_exit_marker(&server.socket, &stub, &marker);
+    let argv_ref: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
+    server.new_session("zz-pckr-host", &host, &argv_ref);
+
+    wait_for(
+        DEFAULT_TIMEOUT,
+        || server.capture_pane("zz-pckr-host"),
+        |t| t.contains("TILES —"),
+    );
+    server.send_literal("zz-pckr-host", "q");
+    wait_for(
+        Duration::from_secs(3),
+        || marker.exists().to_string(),
+        |s| s == "true",
+    );
 }
