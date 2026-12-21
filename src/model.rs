@@ -295,8 +295,21 @@ pub fn apply_status(rows: &mut [SessionRow], result: StatusResult) -> bool {
 }
 
 /// Copies the `@picker_*` option fields from `entries` into the rows with
-/// the same session name. Not yet implemented.
-pub fn apply_session_options(_rows: &mut [SessionRow], _entries: &[SessionEntry]) {}
+/// the same session name: ATTN, RUNNER, PHASE, PR, and the parsed
+/// last-active epoch. BRANCH and STATUS are left as they are, so git results
+/// already computed stay on the row. Entries with no matching row are ignored.
+pub fn apply_session_options(rows: &mut [SessionRow], entries: &[SessionEntry]) {
+    for row in rows.iter_mut() {
+        let Some(e) = entries.iter().find(|e| e.name == row.name) else {
+            continue;
+        };
+        row.attn = attn_string(&e.picker_status, &e.picker_server);
+        row.runner = runner_string(&e.picker_runner);
+        row.phase = phase_string(&e.picker_phase);
+        row.pr = e.picker_pr.clone();
+        row.last_active = parse_epoch(&e.picker_last_active);
+    }
+}
 
 /// Builds the full row list from the current tmux session list, resolving
 /// git branch/project info for each session's path.
@@ -319,15 +332,39 @@ pub fn build_rows(tmux: &Tmux) -> Vec<SessionRow> {
 pub fn run_refresh_hook(tmux: &Tmux) {
     if let Some(cmd) = tmux.show_global_option("@picker_refresh_cmd") {
         if !cmd.is_empty() {
-            let _ = Command::new("sh")
-                .arg("-c")
-                .arg(&cmd)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            run_hook_cmd(&cmd);
         }
     }
+}
+
+/// Runs one hook command via `sh -c` and waits for it to exit. Output and
+/// errors are discarded, and the exit status is ignored.
+fn run_hook_cmd(cmd: &str) {
+    let _ = Command::new("sh")
+        .arg("-c")
+        .arg(cmd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// Reads `@picker_refresh_cmd` and, if it is set and non-empty, runs it on a
+/// background thread. The returned receiver gets one message when the hook
+/// exits. The caller re-reads the per-session options and usage then. The
+/// thread is never joined, so a slow hook never blocks the caller. Returns
+/// None when the option is unset or empty.
+pub fn spawn_refresh_hook(tmux: &Tmux) -> Option<mpsc::Receiver<()>> {
+    let cmd = tmux.show_global_option("@picker_refresh_cmd")?;
+    if cmd.is_empty() {
+        return None;
+    }
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        run_hook_cmd(&cmd);
+        let _ = tx.send(());
+    });
+    Some(rx)
 }
 
 /// Shared wall-clock budget for one batch of `@picker_tile_cmd` runs, so a

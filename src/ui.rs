@@ -81,31 +81,34 @@ fn key_from_event(code: KeyCode) -> Option<Key> {
     }
 }
 
-/// One list build: refresh hook, rows, tile info, disk info, and usage, in
-/// that order so the hook can update `@picker_tile_cmd` inputs and
-/// `@picker_usage`. Rows come from tmux alone with BRANCH and STATUS pending;
-/// the returned receiver delivers the git results from background workers,
-/// and the caller replaces its old receiver with it (dropping the old one
-/// stops the old workers). Disk info only reads the cache; stale caches start
-/// a background scan and never block here.
-fn reload(app: &mut App, tmux: &Tmux) -> Receiver<StatusResult> {
-    model::run_refresh_hook(tmux);
+/// One list build. The refresh hook starts in the background and its
+/// options and usage are applied when it exits. Rows come from tmux alone
+/// with BRANCH and STATUS pending. The first receiver delivers the git
+/// results from background workers. The caller replaces its old receiver
+/// with it, and dropping the old one stops the old workers. The second
+/// receiver, if any, signals when the hook exits. Tile info, disk info, and
+/// usage are read immediately. Disk info only reads the cache, and stale
+/// caches start a background scan that never blocks here.
+fn reload(app: &mut App, tmux: &Tmux) -> (Receiver<StatusResult>, Option<Receiver<()>>) {
+    let hook_rx = model::spawn_refresh_hook(tmux);
     let (rows, jobs) = model::build_pending_rows(tmux);
     let status_rx = model::spawn_status_workers(jobs);
     app.set_rows(rows);
     app.set_tile_info(model::build_tile_info(tmux));
     app.set_disk_info(model::build_disk_info(tmux, model::now_epoch()));
     app.set_usage(model::read_usage(tmux));
-    status_rx
+    (status_rx, hook_rx)
 }
 
 /// Entry point: runs the interactive picker to completion. Never returns an
 /// `Err` for tmux-side failures (per parity.md, a failed switch is silent);
 /// only terminal setup I/O errors propagate. The first frame draws as soon as
 /// tmux answers; BRANCH and STATUS show `…` until background workers report
-/// each session's git status.
+/// each session's git status. The refresh hook runs in the background, and
+/// its receiver is passed to the event loop, which applies the options and
+/// usage when the hook exits.
 pub fn run(tmux: &Tmux) -> io::Result<()> {
-    model::run_refresh_hook(tmux);
+    let hook_rx = model::spawn_refresh_hook(tmux);
     let (rows, jobs) = model::build_pending_rows(tmux);
     let status_rx = model::spawn_status_workers(jobs);
     let mut app = App::new(rows);
@@ -120,7 +123,7 @@ pub fn run(tmux: &Tmux) -> io::Result<()> {
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
 
-    let outcome = event_loop(&mut terminal, &mut app, tmux, status_rx);
+    let outcome = event_loop(&mut terminal, &mut app, tmux, status_rx, hook_rx);
 
     restore_terminal();
 
@@ -140,13 +143,21 @@ pub fn run(tmux: &Tmux) -> io::Result<()> {
 /// `STATUS_POLL_INTERVAL`; once every worker has finished it drops to
 /// `AGE_REDRAW_INTERVAL`. A kill replaces it with the receiver from the
 /// reload. Exiting never waits for workers.
+///
+/// `hook_rx` signals that the background refresh hook has exited. The loop
+/// then re-reads the per-session options and `@picker_usage` once and drops
+/// the receiver. It polls on the fast interval while the hook is running. A
+/// kill replaces it with the receiver from the reload, if the reload started
+/// a hook.
 fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     app: &mut App,
     tmux: &Tmux,
     status_rx: Receiver<StatusResult>,
+    hook_rx: Option<Receiver<()>>,
 ) -> io::Result<Option<String>> {
     let mut status_rx = Some(status_rx);
+    let mut hook_rx = hook_rx;
     loop {
         if let Some(rx) = &status_rx {
             loop {
@@ -160,9 +171,19 @@ fn event_loop(
                 }
             }
         }
+        if let Some(rx) = &hook_rx {
+            match rx.try_recv() {
+                Ok(()) | Err(TryRecvError::Disconnected) => {
+                    app.apply_session_options(&tmux.list_sessions());
+                    app.set_usage(model::read_usage(tmux));
+                    hook_rx = None;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
         terminal.draw(|f| draw(f, app))?;
 
-        let interval = if status_rx.is_some() {
+        let interval = if status_rx.is_some() || hook_rx.is_some() {
             STATUS_POLL_INTERVAL
         } else {
             AGE_REDRAW_INTERVAL
@@ -185,7 +206,9 @@ fn event_loop(
             Effect::Switch(name) => return Ok(Some(name)),
             Effect::Kill(name) => {
                 actions::kill_session(tmux, &name);
-                status_rx = Some(reload(app, tmux));
+                let (rx, hook) = reload(app, tmux);
+                status_rx = Some(rx);
+                hook_rx = hook;
             }
             Effect::RequestKill(name) => {
                 // The CURRENT session is a silent no-op, checked BEFORE
@@ -196,7 +219,9 @@ fn event_loop(
                 let classification = kill_safety::classify(&name);
                 if classification.tier == KillTier::Safe {
                     actions::kill_session(tmux, &name);
-                    status_rx = Some(reload(app, tmux));
+                    let (rx, hook) = reload(app, tmux);
+                    status_rx = Some(rx);
+                    hook_rx = hook;
                 } else {
                     app.arm_confirm_kill(name, classification.tier, classification.reason);
                 }
