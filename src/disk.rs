@@ -145,8 +145,6 @@ pub fn common_dir(path: &Path) -> Option<PathBuf> {
 /// ones (their worktree directory is gone but their admin entry remains).
 /// Git skips entries whose `gitdir` file is missing or empty, and this does
 /// too.
-// No non-test caller yet: `model.rs` still counts with `worktree_paths`.
-#[allow(dead_code)]
 pub fn worktree_count(common_dir: &Path) -> usize {
     let linked = std::fs::read_dir(common_dir.join("worktrees"))
         .map(|entries| {
