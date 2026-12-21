@@ -32,10 +32,12 @@ bind g run-shell "pckr jump-root"
 ```
 
 Optionally set `@picker_refresh_cmd` (e.g. `set -g @picker_refresh_cmd
-"phoenix-picker-server.sh detect"`) to run an arbitrary shell command before
-each list build, letting other tools refresh session metadata just before
-pckr renders it. You can also set `@picker_tile_cmd` to run a per-project
-command in the tiled view (see Plugin contract below).
+"phoenix-picker-server.sh detect"`) to run a shell command that refreshes
+session metadata. `pckr list` waits for the command to finish before it
+builds the list. The TUI starts the command in the background and draws
+without waiting. When the command exits, the TUI re-reads the session
+options and `@picker_usage`. You can also set `@picker_tile_cmd` to run a
+per-project command in the tiled view (see Plugin contract below).
 
 ## Keys
 
@@ -135,9 +137,11 @@ is rendered as the AGE column showing minutes since activity (e.g. `3m`, `1h12m`
 ages strictly older than 15 minutes (`STALE_AFTER_SECS` in src/model.rs) render
 in red. When unset or not a valid non-negative integer, the AGE cell is blank.
 The writer (e.g. `tm runs event` or a hook) is outside pckr.
-pckr also runs the global `@picker_refresh_cmd` (via `sh -c`) before each
-list build, initial and every refresh. These option names and semantics are
-a frozen public contract other tools can depend on.
+pckr also runs the global `@picker_refresh_cmd` (via `sh -c`) at each list
+build, initial and every refresh. `pckr list` waits for it. The TUI runs it
+in the background and applies the session options when it exits. These
+option names and semantics are a frozen public contract other tools can
+depend on.
 
 The global `@picker_tile_cmd` option runs a shell command once per project
 at each list build. The command runs as `sh -c "$cmd" sh <project> <root>`,
@@ -209,8 +213,8 @@ cell renders red when `blocked`. The tiled view counts each project's
 sessions with a `[N blocked]` count; pckr never ages out any phase, so
 clearing it is the writer's job (for example `tm runs reap` or a hook).
 
-pckr also reads the global `@picker_usage` option at every list build, after
-`@picker_refresh_cmd` runs, and renders it as-is on its own line under the
+pckr also reads the global `@picker_usage` option at every list build, and
+again when `@picker_refresh_cmd` exits, and renders it as-is on its own line under the
 help line (flat and tiled views), for example
 `tmux set-option -g @picker_usage "claude 62% | opencode 3.1M tok"`. pckr
 never parses the value; the writer decides what it says. When the option is

@@ -182,6 +182,13 @@ impl App {
         model::apply_status(&mut self.rows, result);
     }
 
+    /// Updates the `@picker_*` fields (ATTN, RUNNER, PHASE, PR, last active)
+    /// on each row whose name appears in `entries`. BRANCH and STATUS keep
+    /// their computed values. Selection, mode, filter, and view are untouched.
+    pub fn apply_session_options(&mut self, entries: &[crate::tmux::SessionEntry]) {
+        model::apply_session_options(&mut self.rows, entries);
+    }
+
     pub fn selected(&self) -> usize {
         self.selected
     }
