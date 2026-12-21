@@ -1001,9 +1001,12 @@ fn kill_removes_session_worktree_directory_and_worktree_registration_when_tier_i
         !sessions.contains(&"wt-target".to_string()),
         "wt-target session must be gone after kill; sessions: {sessions:?}"
     );
-    assert!(
-        !worktree_dir.exists(),
-        "worktree directory must be removed after kill"
+    // pckr kills the tmux session before it runs `git worktree remove`, so
+    // the directory can outlive the session by a moment.
+    wait_for(
+        DEFAULT_TIMEOUT,
+        || worktree_dir.exists().to_string(),
+        |exists| exists == "false",
     );
 
     let worktree_list =
