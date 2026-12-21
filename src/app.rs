@@ -16,6 +16,8 @@ pub enum Mode {
     Insert,
     /// Tiered kill confirmation is armed; see `App::pending_kill`.
     ConfirmKill,
+    /// Typing a project-name search in the tile grid; see `App::tile_search`.
+    TileSearch,
 }
 
 /// A kill request awaiting confirmation (armed by `App::arm_confirm_kill`).
@@ -103,6 +105,10 @@ pub struct App {
     usage: Option<String>,
     /// One-line transient message shown on the prompt line; cleared by the next key press.
     status_message: Option<String>,
+    /// Project-name search typed in `Mode::TileSearch`.
+    tile_search: String,
+    /// Project selected when `/` started the search, restored by `Esc`.
+    tile_search_origin: Option<String>,
 }
 
 /// Case-insensitive, non-contiguous subsequence match: every char of
@@ -160,6 +166,8 @@ impl App {
             disk_info: std::collections::HashMap::new(),
             usage: None,
             status_message: None,
+            tile_search: String::new(),
+            tile_search_origin: None,
         }
     }
 
@@ -169,6 +177,11 @@ impl App {
 
     pub fn filter(&self) -> &str {
         &self.filter
+    }
+
+    /// Project-name search typed in `Mode::TileSearch`; empty outside it.
+    pub fn tile_search(&self) -> &str {
+        &self.tile_search
     }
 
     pub fn rows(&self) -> &[SessionRow] {
@@ -230,9 +243,20 @@ impl App {
         self.status_message = Some(msg);
     }
 
-    /// Groups ALL rows (not the filtered view) by project, in first-
-    /// appearance order, with per-project roll-ups.
+    /// Tiles for the projects whose name matches `tile_search` (case-insensitive
+    /// subsequence, see `subsequence_match`), in first-appearance order. An empty
+    /// search returns every project. `tile_selected` and drill selection index
+    /// into this list.
     pub fn tiles(&self) -> Vec<ProjectTile> {
+        self.all_tiles()
+            .into_iter()
+            .filter(|t| subsequence_match(&t.project, &self.tile_search))
+            .collect()
+    }
+
+    /// Groups ALL rows (not the filtered view) by project, in first-
+    /// appearance order, with per-project roll-ups. `tiles` filters this list.
+    fn all_tiles(&self) -> Vec<ProjectTile> {
         let mut tiles: Vec<ProjectTile> = Vec::new();
         let mut index: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
         for row in &self.rows {
@@ -445,6 +469,7 @@ impl App {
             Mode::Normal => self.handle_normal_key(key),
             Mode::Insert => self.handle_insert_key(key),
             Mode::ConfirmKill => self.handle_confirm_kill_key(key),
+            Mode::TileSearch => self.handle_tile_search_key(key),
         }
     }
 
@@ -522,9 +547,85 @@ impl App {
                 }
                 Effect::None
             }
+            Key::Char('/') => {
+                self.start_tile_search();
+                Effect::None
+            }
             Key::Char('q') | Key::Esc => Effect::Quit,
             Key::Char('g') => Effect::JumpRoot,
             _ => Effect::None,
+        }
+    }
+
+    /// Enters `Mode::TileSearch` with an empty search and remembers the
+    /// selected project so `Esc` can select it again.
+    fn start_tile_search(&mut self) {
+        self.tile_search_origin = self
+            .tiles()
+            .get(self.tile_selected)
+            .map(|t| t.project.clone());
+        self.tile_search.clear();
+        self.mode = Mode::TileSearch;
+    }
+
+    /// Keys in `Mode::TileSearch`. Printable keys edit the search and reset
+    /// the selection to the first match. `Enter` opens the selected match,
+    /// and `Esc` cancels and restores the project selected before `/`.
+    fn handle_tile_search_key(&mut self, key: Key) -> Effect {
+        match key {
+            Key::Char(c) => {
+                self.tile_search.push(c);
+                self.tile_selected = 0;
+                Effect::None
+            }
+            Key::Backspace => {
+                self.tile_search.pop();
+                self.tile_selected = 0;
+                Effect::None
+            }
+            Key::Left => {
+                self.move_tile_selection(-1);
+                Effect::None
+            }
+            Key::Right => {
+                self.move_tile_selection(1);
+                Effect::None
+            }
+            Key::Enter => {
+                let Some(project) = self
+                    .tiles()
+                    .get(self.tile_selected)
+                    .map(|t| t.project.clone())
+                else {
+                    return Effect::None;
+                };
+                self.tile_search.clear();
+                self.tile_search_origin = None;
+                self.tile_selected = self
+                    .all_tiles()
+                    .iter()
+                    .position(|t| t.project == project)
+                    .unwrap_or(0);
+                self.mode = Mode::Normal;
+                if !self.drilled_rows().is_empty() {
+                    self.view = View::Drilled;
+                    self.drill_selected = 0;
+                }
+                Effect::None
+            }
+            Key::Esc => {
+                self.tile_search.clear();
+                self.mode = Mode::Normal;
+                let origin = self.tile_search_origin.take();
+                let restored = origin
+                    .and_then(|project| self.all_tiles().iter().position(|t| t.project == project));
+                match restored {
+                    Some(index) => self.tile_selected = index,
+                    None => self.clamp_tile_selection(),
+                }
+                Effect::None
+            }
+            Key::Up | Key::Down => Effect::None,
         }
     }
 
@@ -1345,5 +1446,171 @@ mod tests {
             status: "unmerged".to_string(),
         });
         assert_eq!(app.tiles()[0].unmerged_count, 1);
+    }
+
+    // --- tile search ---
+
+    fn five_projects() -> App {
+        App::new(vec![
+            row_with("a1", "alpha", "merged", "-"),
+            row_with("b1", "bravo", "merged", "-"),
+            row_with("c1", "charlie", "merged", "-"),
+            row_with("d1", "delta", "merged", "-"),
+            row_with("e1", "echo", "merged", "-"),
+        ])
+    }
+
+    fn visible_projects(app: &App) -> Vec<String> {
+        app.tiles().into_iter().map(|t| t.project).collect()
+    }
+
+    #[test]
+    fn slash_in_tiles_enters_search_and_typing_narrows_tiles() {
+        let mut app = five_projects();
+        app.handle_key(Key::Char('l'));
+        app.handle_key(Key::Char('l'));
+        app.handle_key(Key::Char('l'));
+        assert_eq!(app.tile_selected(), 3);
+
+        let effect = app.handle_key(Key::Char('/'));
+        assert_eq!(effect, Effect::None);
+        assert_eq!(app.mode(), Mode::TileSearch);
+
+        app.handle_key(Key::Char('a'));
+        assert_eq!(app.tile_search(), "a");
+        assert_eq!(
+            visible_projects(&app),
+            vec!["alpha", "bravo", "charlie", "delta"]
+        );
+        assert_eq!(app.tile_selected(), 0, "selection resets to first match");
+
+        app.handle_key(Key::Char('l'));
+        assert_eq!(app.tile_search(), "al");
+        assert_eq!(visible_projects(&app), vec!["alpha", "charlie"]);
+        assert_eq!(app.tile_selected(), 0);
+    }
+
+    #[test]
+    fn printable_keys_append_to_search_instead_of_acting_in_tiles() {
+        let mut app = five_projects();
+        app.handle_key(Key::Char('/'));
+        for c in ['q', 't', 'g', 'h', 'l', 'j', 'x', '1'] {
+            let effect = app.handle_key(Key::Char(c));
+            assert_eq!(
+                effect,
+                Effect::None,
+                "key {c:?} must not act while searching"
+            );
+        }
+        assert_eq!(app.tile_search(), "qtghljx1");
+        assert_eq!(app.view(), View::Tiles);
+        assert_eq!(app.mode(), Mode::TileSearch);
+    }
+
+    #[test]
+    fn enter_opens_matching_project_and_h_returns_to_full_grid() {
+        let mut app = App::new(vec![
+            row_with("a1", "alpha", "merged", "-"),
+            row_with("b1", "bravo", "merged", "-"),
+            row_with("c1", "charlie", "merged", "-"),
+            row_with("c2", "charlie", "merged", "-"),
+            row_with("d1", "delta", "merged", "-"),
+            row_with("e1", "echo", "merged", "-"),
+        ]);
+        app.handle_key(Key::Char('/'));
+        app.handle_key(Key::Char('c'));
+        app.handle_key(Key::Char('h'));
+        app.handle_key(Key::Char('a'));
+        assert_eq!(visible_projects(&app), vec!["charlie"]);
+
+        let effect = app.handle_key(Key::Enter);
+        assert_eq!(effect, Effect::None);
+        assert_eq!(app.view(), View::Drilled);
+        assert_eq!(app.mode(), Mode::Normal);
+        assert_eq!(app.tile_search(), "");
+        let names: Vec<&str> = app
+            .drilled_rows()
+            .into_iter()
+            .map(|r| r.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["c1", "c2"]);
+
+        app.handle_key(Key::Char('h'));
+        assert_eq!(app.view(), View::Tiles);
+        assert_eq!(
+            visible_projects(&app),
+            vec!["alpha", "bravo", "charlie", "delta", "echo"]
+        );
+        assert_eq!(app.tiles()[app.tile_selected()].project, "charlie");
+    }
+
+    #[test]
+    fn enter_with_no_matches_stays_in_search() {
+        let mut app = five_projects();
+        app.handle_key(Key::Char('/'));
+        app.handle_key(Key::Char('z'));
+        assert!(visible_projects(&app).is_empty());
+
+        let effect = app.handle_key(Key::Enter);
+        assert_eq!(effect, Effect::None);
+        assert_eq!(app.mode(), Mode::TileSearch);
+        assert_eq!(app.view(), View::Tiles);
+        assert_eq!(app.tile_search(), "z");
+    }
+
+    #[test]
+    fn esc_cancels_search_and_restores_pre_search_selection() {
+        let mut app = five_projects();
+        app.handle_key(Key::Char('l'));
+        app.handle_key(Key::Char('l'));
+        assert_eq!(app.tile_selected(), 2);
+
+        app.handle_key(Key::Char('/'));
+        app.handle_key(Key::Char('d'));
+        assert_eq!(visible_projects(&app), vec!["delta"]);
+
+        let effect = app.handle_key(Key::Esc);
+        assert_eq!(
+            effect,
+            Effect::None,
+            "esc cancels the search, it does not quit"
+        );
+        assert_eq!(app.mode(), Mode::Normal);
+        assert_eq!(app.tile_search(), "");
+        assert_eq!(app.view(), View::Tiles);
+        assert_eq!(visible_projects(&app).len(), 5);
+        assert_eq!(app.tile_selected(), 2);
+    }
+
+    #[test]
+    fn backspace_deletes_last_char_and_left_right_move_among_matches() {
+        let mut app = five_projects();
+        app.handle_key(Key::Char('/'));
+        app.handle_key(Key::Char('a'));
+        app.handle_key(Key::Char('l'));
+        assert_eq!(visible_projects(&app), vec!["alpha", "charlie"]);
+
+        app.handle_key(Key::Backspace);
+        assert_eq!(app.tile_search(), "a");
+        assert_eq!(app.tile_selected(), 0);
+        assert_eq!(visible_projects(&app).len(), 4);
+
+        app.handle_key(Key::Right);
+        assert_eq!(app.tile_selected(), 1);
+        app.handle_key(Key::Right);
+        app.handle_key(Key::Right);
+        app.handle_key(Key::Right);
+        assert_eq!(app.tile_selected(), 3, "clamped at last visible match");
+        app.handle_key(Key::Left);
+        assert_eq!(app.tile_selected(), 2);
+
+        app.handle_key(Key::Up);
+        app.handle_key(Key::Down);
+        assert_eq!(
+            app.tile_selected(),
+            2,
+            "up and down do nothing while searching"
+        );
+        assert_eq!(app.mode(), Mode::TileSearch);
     }
 }
