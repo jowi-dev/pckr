@@ -1479,7 +1479,7 @@ fn tiled_view_drill_in_and_switch() {
         "no session table header before drilling in:\n{text}"
     );
     assert!(
-        text.contains("TILES — h/l:project | enter:open | t:flat | g:root | q/esc:quit"),
+        text.contains("TILES — h/l:project | /:search | enter:open | t:flat | g:root | q/esc:quit"),
         "tiled help line must be rendered:\n{text}"
     );
     assert!(text.contains("[T] project >"));
@@ -1538,6 +1538,86 @@ fn tiled_view_drill_in_and_switch() {
         exit_code.trim(),
         "0",
         "pckr must exit 0 after a tiled-view switch"
+    );
+}
+
+#[test]
+fn tiled_view_search_narrows_tiles_and_opens_match() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let server = TestServer::new("tiled-search");
+
+    // Five repos, one session each. The search targets the last one,
+    // `proj-echo`, and the other four must disappear while searching.
+    let repos_parent = fresh_dir("tiled-search-repos");
+    let names = ["alpha", "bravo", "charlie", "delta", "echo"];
+    let mut repos = Vec::new();
+    for name in names {
+        let repo = repos_parent.join(format!("proj-{name}"));
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("f.txt"), format!("{name}\n")).unwrap();
+        git(&repo, &["add", "f.txt"]);
+        git_commit(&repo, "initial");
+        repos.push(repo);
+    }
+
+    let dir_host = fresh_dir("tiled-search-host");
+    let marker_dir = fresh_dir("tiled-search-marker");
+    let marker_path = marker_dir.join("exit-code");
+
+    for (name, repo) in names.iter().zip(&repos) {
+        server.new_session(&format!("sess-{name}"), repo, &["sh"]);
+    }
+    let argv = pckr_argv_with_exit_marker(&server.socket, &marker_path);
+    let argv_ref: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
+    server.new_session("zz-pckr-host", &dir_host, &argv_ref);
+
+    wait_for(
+        DEFAULT_TIMEOUT,
+        || server.capture_pane("zz-pckr-host"),
+        |t| t.contains("TILES —") && names.iter().all(|n| t.contains(&format!("proj-{n}"))),
+    );
+
+    // `/` then a subsequence of proj-echo: only that tile stays visible.
+    server.send_literal("zz-pckr-host", "/");
+    server.send_literal("zz-pckr-host", "ech");
+
+    let text = wait_for(
+        DEFAULT_TIMEOUT,
+        || server.capture_pane("zz-pckr-host"),
+        |t| t.contains("[/] search > ech") && t.contains("proj-echo"),
+    );
+    for name in &names[..4] {
+        assert!(
+            !text.contains(&format!("proj-{name}")),
+            "non-matching tile proj-{name} must be hidden while searching:\n{text}"
+        );
+    }
+
+    // Enter opens the matched project's session list.
+    server.send_key("zz-pckr-host", "Enter");
+
+    let text = wait_for(
+        DEFAULT_TIMEOUT,
+        || server.capture_pane("zz-pckr-host"),
+        |t| t.contains("SESSIONS —") && t.contains("sess-echo") && t.contains("tiles › proj-echo"),
+    );
+    assert!(
+        !text.contains("sess-alpha"),
+        "drilled list must show only the matched project's sessions:\n{text}"
+    );
+
+    // Esc from the drilled list returns to the grid, which shows every tile again.
+    server.send_key("zz-pckr-host", "Escape");
+
+    let text = wait_for(
+        DEFAULT_TIMEOUT,
+        || server.capture_pane("zz-pckr-host"),
+        |t| t.contains("TILES —") && names.iter().all(|n| t.contains(&format!("proj-{n}"))),
+    );
+    assert!(
+        text.contains("[T] project >"),
+        "tiles prompt expected after returning to the grid:\n{text}"
     );
 }
 

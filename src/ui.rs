@@ -29,7 +29,10 @@ use crate::render;
 use crate::tmux::Tmux;
 
 const NORMAL_HELP: &str = "NORMAL — enter:switch | x:kill | o:pr | g:root | t:tiles | 1-9:jump | i:filter | q/esc:quit | [merged]=safe to close";
-const TILES_HELP: &str = "TILES — h/l:project | enter:open | t:flat | g:root | q/esc:quit";
+const TILES_HELP: &str =
+    "TILES — h/l:project | /:search | enter:open | t:flat | g:root | q/esc:quit";
+const TILE_SEARCH_HELP: &str =
+    "SEARCH — type to find a project | ←/→:move | enter:open | esc:cancel";
 const DRILLED_HELP: &str =
     "SESSIONS — j/k:move | enter:switch | x:kill | o:pr | h/esc:back | t:flat | q:quit";
 const INSERT_HELP: &str = "INSERT — type to filter | enter:switch | esc:normal mode";
@@ -302,6 +305,7 @@ fn draw_help_line(frame: &mut Frame, area: Rect, app: &App) {
     let text = match app.mode() {
         Mode::ConfirmKill => CONFIRM_HELP,
         Mode::Insert => INSERT_HELP,
+        Mode::TileSearch => TILE_SEARCH_HELP,
         Mode::Normal => match app.view() {
             View::Flat => NORMAL_HELP,
             View::Tiles => TILES_HELP,
@@ -315,6 +319,7 @@ fn draw_prompt_line(frame: &mut Frame, area: Rect, app: &App) {
     let text = match app.mode() {
         Mode::ConfirmKill => confirm_kill_prompt(app),
         Mode::Insert => format!("[I] filter > {}", app.filter()),
+        Mode::TileSearch => format!("[/] search > {}", app.tile_search()),
         Mode::Normal => {
             if let Some(msg) = app.status_message() {
                 msg.to_string()
@@ -330,6 +335,11 @@ fn draw_prompt_line(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(text), area);
     if app.mode() == Mode::Insert {
         let cursor_x = area.x + "[I] filter > ".len() as u16 + app.filter().chars().count() as u16;
+        frame.set_cursor_position((cursor_x, area.y));
+    }
+    if app.mode() == Mode::TileSearch {
+        let cursor_x =
+            area.x + "[/] search > ".len() as u16 + app.tile_search().chars().count() as u16;
         frame.set_cursor_position((cursor_x, area.y));
     }
 }
@@ -470,6 +480,11 @@ fn draw_tile_grid(
     (cols, row_offset, visible_rows): (usize, usize, usize),
     now: u64,
 ) {
+    // No visible tiles (for example, a search with no matches): nothing to
+    // draw, and the card sizes below would divide by zero.
+    if cols == 0 || visible_rows == 0 {
+        return;
+    }
     let card_width = area.width / cols as u16;
     let card_height = area.height / visible_rows as u16;
 
@@ -1635,5 +1650,59 @@ mod tests {
             !text.contains("[N] session >"),
             "normal prompt should not render"
         );
+    }
+
+    #[test]
+    fn tiles_help_line_lists_search_key() {
+        assert_eq!(
+            TILES_HELP,
+            "TILES — h/l:project | /:search | enter:open | t:flat | g:root | q/esc:quit"
+        );
+    }
+
+    #[test]
+    fn tile_search_shows_search_help_and_prompt_with_text() {
+        let rows = vec![row_with(1, "a1", "projx", "merged", "-")];
+        let mut app = App::new(rows);
+        app.handle_key(Key::Char('/'));
+        app.handle_key(Key::Char('a'));
+        app.handle_key(Key::Char('b'));
+        app.handle_key(Key::Char('c'));
+
+        let backend = TestBackend::new(120, 20);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, &app)).unwrap();
+
+        let text = buffer_text(&terminal);
+        assert!(
+            text.contains("SEARCH — type to find a project | ←/→:move | enter:open | esc:cancel"),
+            "search help line missing:\n{text}"
+        );
+        assert!(
+            text.contains("[/] search > abc"),
+            "search prompt missing:\n{text}"
+        );
+    }
+
+    #[test]
+    fn tile_search_hides_tiles_whose_project_does_not_match() {
+        let rows = vec![
+            row_with(1, "a1", "projx", "merged", "-"),
+            row_with(2, "b1", "projy", "merged", "-"),
+            row_with(3, "c1", "projz", "merged", "-"),
+        ];
+        let mut app = App::new(rows);
+        app.handle_key(Key::Char('/'));
+        app.handle_key(Key::Char('p'));
+        app.handle_key(Key::Char('z'));
+
+        let backend = TestBackend::new(120, 20);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, &app)).unwrap();
+
+        let text = buffer_text(&terminal);
+        assert!(text.contains("projz"), "matching tile missing:\n{text}");
+        assert!(!text.contains("projx"), "non-matching tile shown:\n{text}");
+        assert!(!text.contains("projy"), "non-matching tile shown:\n{text}");
     }
 }
