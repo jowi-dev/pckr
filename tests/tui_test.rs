@@ -2607,14 +2607,20 @@ fn drilled_list_deletes_sessionless_worktrees() {
         t.contains("Delete worktree 'wt-2-clean'?")
     });
     server.send_literal(host, "y");
-    wait_for(DEFAULT_TIMEOUT, capture, |t| {
-        lines_tagged(t, "[no session]")
-            .iter()
-            .all(|l| !l.contains("wt-2-clean"))
-            && t.contains("wt-3-dirty")
-    });
+    wait_for(
+        DEFAULT_TIMEOUT,
+        || worktree_list(&repo),
+        |l| !l.contains("wt-2-clean"),
+    );
     assert!(!wt2.exists(), "clean worktree dir must be gone");
-    assert!(!worktree_list(&repo).contains("wt-2-clean"));
+    // The deleted row stays listed (struck through) until the next refresh,
+    // so the cursor stays on it and the rows below do not shift. x on it does
+    // nothing.
+    server.send_literal(host, "x");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!capture().contains("Delete worktree"));
+    assert!(capture().contains("wt-2-clean"));
+    server.send_literal(host, "j");
 
     // b. Dirty worktree: git refuses, second prompt, n keeps it.
     server.send_literal(host, "x");
@@ -2646,9 +2652,11 @@ fn drilled_list_deletes_sessionless_worktrees() {
         t.contains("Force delete worktree 'wt-3-dirty'?")
     });
     server.send_literal(host, "y");
-    wait_for(DEFAULT_TIMEOUT, capture, |t| {
-        lines_tagged(t, "[no session]").is_empty() && t.contains("wt-4-missing")
-    });
+    wait_for(
+        DEFAULT_TIMEOUT,
+        || worktree_list(&repo),
+        |l| !l.contains("wt-3-dirty"),
+    );
     assert!(
         !wt3.exists(),
         "forced delete must remove the dirty worktree"
@@ -2656,13 +2664,23 @@ fn drilled_list_deletes_sessionless_worktrees() {
     assert!(!worktree_list(&repo).contains("wt-3-dirty"));
 
     // c. Missing worktree: clear the admin entry.
+    server.send_literal(host, "j");
     server.send_literal(host, "x");
     wait_for(DEFAULT_TIMEOUT, capture, |t| {
         t.contains("Clear missing worktree 'wt-4-missing'?")
     });
     server.send_literal(host, "y");
-    wait_for(DEFAULT_TIMEOUT, capture, |t| !t.contains("[missing]"));
-    assert!(!worktree_list(&repo).contains("wt-4-missing"));
+    wait_for(
+        DEFAULT_TIMEOUT,
+        || worktree_list(&repo),
+        |l| !l.contains("wt-4-missing"),
+    );
+
+    // A refresh drops the deleted rows.
+    server.send_literal(host, "r");
+    wait_for(DEFAULT_TIMEOUT, capture, |t| {
+        t.contains("SESSIONS —") && !t.contains("[no session]") && !t.contains("[missing]")
+    });
 
     // The worktree with a session and the main checkout are untouched.
     assert!(wt1.exists());

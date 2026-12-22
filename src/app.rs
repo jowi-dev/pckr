@@ -152,7 +152,9 @@ pub struct App {
     /// Sessionless linked worktrees by project, shown after the session rows
     /// in the drilled list.
     worktrees: std::collections::HashMap<String, Vec<LinkedWorktree>>,
-    /// Worktrees whose removal is running in the background. `x` ignores them.
+    /// Worktrees whose removal is running in the background or has finished
+    /// since the last refresh. Their rows render struck through, and `x`
+    /// ignores them.
     removing: std::collections::HashSet<PathBuf>,
     pending_remove: Option<PendingRemove>,
 }
@@ -397,9 +399,13 @@ impl App {
     }
 
     /// Replaces the sessionless worktrees (project -> worktrees) and clamps
-    /// the drill selection.
+    /// the drill selection. Removal marks are kept only for worktrees that
+    /// are still listed.
     pub fn set_worktrees(&mut self, info: std::collections::HashMap<String, Vec<LinkedWorktree>>) {
         self.worktrees = info;
+        let worktrees = &self.worktrees;
+        self.removing
+            .retain(|path| worktrees.values().flatten().any(|w| &w.path == path));
         self.clamp_drill_selection();
     }
 
@@ -413,16 +419,15 @@ impl App {
         self.removing.contains(path)
     }
 
-    /// Ends a background removal. The mark is always cleared. When `removed`
-    /// is true the worktree also leaves every project's list, and the drill
-    /// selection is clamped.
+    /// Ends a background removal. When `removed` is false the mark is
+    /// cleared so `x` works on the row again. When it is true the mark stays:
+    /// the row keeps its strike-through and stays listed until the next
+    /// refresh (`set_worktrees`), like a killed session row. Keeping the row
+    /// stops the rows below it from shifting under the cursor while the user
+    /// marks other rows.
     pub fn finish_remove(&mut self, path: &Path, removed: bool) {
-        self.removing.remove(path);
-        if removed {
-            for list in self.worktrees.values_mut() {
-                list.retain(|w| w.path != path);
-            }
-            self.clamp_drill_selection();
+        if !removed {
+            self.removing.remove(path);
         }
     }
 
@@ -2036,15 +2041,35 @@ mod tests {
     }
 
     #[test]
-    fn finish_remove_true_drops_the_row_and_clamps_selection() {
+    fn finish_remove_true_keeps_the_row_struck_and_the_cursor_in_place() {
         let mut app = worktree_app();
-        select_drill(&mut app, 3);
-        let gone = std::path::PathBuf::from("/wt/gone");
-        app.mark_removing(gone.clone());
-        app.finish_remove(&gone, true);
-        assert!(!app.is_removing(&gone));
-        assert_eq!(app.drilled_worktrees().len(), 1);
+        select_drill(&mut app, 2);
+        let a = std::path::PathBuf::from("/wt/a");
+        app.mark_removing(a.clone());
+        app.finish_remove(&a, true);
+        // The row stays (struck through) until the next refresh, so rows
+        // below it do not shift while the user is still marking others.
+        assert!(app.is_removing(&a));
+        assert_eq!(app.drilled_worktrees().len(), 2);
         assert_eq!(app.drill_selected(), 2);
+        assert_eq!(app.handle_key(Key::Char('x')), Effect::None);
+        assert_eq!(app.mode(), Mode::Normal);
+    }
+
+    #[test]
+    fn set_worktrees_drops_marks_for_worktrees_no_longer_listed() {
+        let mut app = worktree_app();
+        let a = std::path::PathBuf::from("/wt/a");
+        let gone = std::path::PathBuf::from("/wt/gone");
+        app.mark_removing(a.clone());
+        app.mark_removing(gone.clone());
+        app.finish_remove(&a, true);
+        let mut info = std::collections::HashMap::new();
+        info.insert("p".to_string(), vec![wt("/wt/gone", true)]);
+        app.set_worktrees(info);
+        assert!(!app.is_removing(&a));
+        assert!(app.is_removing(&gone));
+        assert_eq!(app.drilled_worktrees().len(), 1);
     }
 
     #[test]

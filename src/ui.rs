@@ -170,8 +170,9 @@ pub fn run(tmux: &Tmux) -> io::Result<()> {
 ///
 /// A worktree removal (`Effect::RemoveWorktree`) runs `worktree::remove` on a
 /// thread and reports through a channel the loop drains on every wake. The
-/// loop polls on the fast interval while any removal is in flight. A
-/// success drops the row. When git refuses a plain remove because the
+/// loop polls on the fast interval while any removal is in flight. After a
+/// success the row stays struck through until the next refresh, so rows do
+/// not move while the user marks others. When git refuses a plain remove because the
 /// worktree is dirty, the loop arms the force confirmation. Any other
 /// failure shows in the prompt line. A restore (`Effect::Restore`) starts a
 /// detached session in the worktree and returns its name, so the caller

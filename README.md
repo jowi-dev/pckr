@@ -158,6 +158,8 @@ rows. Session rows keep the plain remove in the kill flow. `x` on a missing
 worktree runs `git worktree prune` to clear its entry. `enter` on a missing
 worktree does not start a session; pckr shows
 `restore: worktree directory is gone` instead.
+A deleted row stays listed, struck through, until the next refresh (`r`),
+so the rows below it do not move while you mark others.
 
 ## Plugin contract
 
