@@ -24,7 +24,8 @@ pub enum Mode {
     ConfirmKill,
     /// Typing a project-name search in the tile grid; see `App::tile_search`.
     TileSearch,
-    /// Worktree removal confirmation is armed; see `App::pending_remove`.
+    /// The force-delete popup is open for a worktree with modified or
+    /// untracked files; see `App::pending_remove`.
     ConfirmRemove,
 }
 
@@ -36,13 +37,12 @@ pub struct PendingKill {
     pub reason: String,
 }
 
-/// A worktree removal awaiting confirmation. `force` is true when git already
-/// refused a plain remove (see `App::mark_refused`), and `reason` then
-/// holds git's message.
+/// A forced worktree removal awaiting confirmation (armed by
+/// `App::arm_force_remove`). `reason` says why a plain remove cannot delete
+/// the worktree, usually git's message about modified or untracked files.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingRemove {
     pub worktree: LinkedWorktree,
-    pub force: bool,
     pub reason: String,
 }
 
@@ -102,7 +102,9 @@ pub enum Effect {
     /// Kill this session: the caller marks the row as closing (see
     /// `App::mark_closing`) and runs the kill in the background.
     Kill(String),
-    /// Classify this session's kill-safety tier before killing it.
+    /// Kill this session if it is safe: the caller marks the row as
+    /// closing, runs the kill-safety check in the background, and reports
+    /// the result through `App::finish_classify`.
     RequestKill(String),
     /// Open the pull request for this session's branch in the browser; the picker stays open.
     OpenPr(String),
@@ -149,6 +151,9 @@ pub struct App {
     /// Sessions whose kill is running in the background. Their rows render
     /// struck through and grayed out, and `x` ignores them.
     closing: std::collections::HashSet<String>,
+    /// Sessions `tm runs kill-safety` did not classify as safe, with the tier
+    /// and reason it gave. The next `x` on one opens the kill prompt.
+    kill_refused: std::collections::HashMap<String, (KillTier, String)>,
     /// Sessionless linked worktrees by project, shown after the session rows
     /// in the drilled list.
     worktrees: std::collections::HashMap<String, Vec<LinkedWorktree>>,
@@ -220,6 +225,7 @@ impl App {
             tile_search: String::new(),
             tile_search_origin: None,
             closing: std::collections::HashSet::new(),
+            kill_refused: std::collections::HashMap::new(),
             worktrees: std::collections::HashMap::new(),
             removing: std::collections::HashSet::new(),
             refused: std::collections::HashMap::new(),
@@ -444,24 +450,49 @@ impl App {
         self.refused.insert(path, reason);
     }
 
-    /// Arms the force confirmation for a worktree git already refused:
-    /// records a forced pending remove with git's `reason` and switches to
-    /// `Mode::ConfirmRemove`.
-    fn arm_force_remove(&mut self, worktree: LinkedWorktree, reason: String) {
-        self.pending_remove = Some(PendingRemove {
-            worktree,
-            force: true,
-            reason,
-        });
+    /// Opens the force-delete popup for a worktree that has modified or
+    /// untracked files: records the refusal (see `mark_refused`), sets the
+    /// pending removal with `reason`, and switches to `Mode::ConfirmRemove`.
+    /// The caller calls this in response to the user's own `x`, never when a
+    /// background result arrives, so the popup cannot take a key the user
+    /// meant for something else.
+    pub fn arm_force_remove(&mut self, worktree: LinkedWorktree, reason: String) {
+        self.refused.insert(worktree.path.clone(), reason.clone());
+        self.pending_remove = Some(PendingRemove { worktree, reason });
         self.mode = Mode::ConfirmRemove;
     }
 
-    /// Marks a session as closing after its background kill has started.
+    /// Marks a session as closing: its row is drawn struck through and `x`
+    /// on it does nothing. The TUI marks a row when the user presses `x`,
+    /// before the kill-safety check finishes, and when a confirmed kill
+    /// starts.
     pub fn mark_closing(&mut self, name: String) {
         self.closing.insert(name);
     }
 
-    /// True when the session's background kill has started; see `mark_closing`.
+    /// Clears a closing mark, so the row is drawn normally and `x` works on
+    /// it again. Used when the background kill could not start.
+    pub fn unmark_closing(&mut self, name: &str) {
+        self.closing.remove(name);
+    }
+
+    /// Applies the kill-safety classification of a session whose row was
+    /// marked closing when the user pressed `x`. Returns true for `Safe`: the
+    /// row stays closing and the caller starts the kill. For any other tier
+    /// the row is unmarked and the tier and reason are remembered, and false
+    /// is returned. No prompt opens here, because the result arrives in the
+    /// background while the user may be pressing other keys. The next `x` on
+    /// that row opens the kill prompt.
+    pub fn finish_classify(&mut self, name: &str, tier: KillTier, reason: String) -> bool {
+        if tier == KillTier::Safe {
+            return true;
+        }
+        self.closing.remove(name);
+        self.kill_refused.insert(name.to_string(), (tier, reason));
+        false
+    }
+
+    /// True when the session's row is marked closing; see `mark_closing`.
     pub fn is_closing(&self, name: &str) -> bool {
         self.closing.contains(name)
     }
@@ -497,6 +528,8 @@ impl App {
         let rows = &self.rows;
         self.closing
             .retain(|name| rows.iter().any(|r| &r.name == name));
+        self.kill_refused
+            .retain(|name, _| rows.iter().any(|r| &r.name == name));
         self.clamp_selection();
         self.clamp_tile_selection();
         self.clamp_drill_selection();
@@ -832,34 +865,41 @@ impl App {
         }
     }
 
-    /// `x` on a worktree row arms the y/N removal prompt, or the force prompt
-    /// when git already refused a plain remove (see `mark_refused`). A
-    /// worktree that is being removed, or was removed since the last refresh,
-    /// does nothing.
+    /// `x` on a worktree row asks the caller to remove it without `--force`
+    /// and without a prompt. When git already refused a plain remove (see
+    /// `mark_refused`), `x` opens the force popup instead. A worktree that is
+    /// being removed, or was removed since the last refresh, does nothing.
     fn request_remove(&mut self, worktree: LinkedWorktree) -> Effect {
         if self.is_removing(&worktree.path) {
             return Effect::None;
         }
         match self.refused.get(&worktree.path).cloned() {
-            Some(reason) => self.arm_force_remove(worktree, reason),
-            None => {
-                self.pending_remove = Some(PendingRemove {
-                    worktree,
-                    force: false,
-                    reason: String::new(),
-                });
-                self.mode = Mode::ConfirmRemove;
+            Some(reason) => {
+                self.arm_force_remove(worktree, reason);
+                Effect::None
             }
+            None => Effect::RemoveWorktree {
+                worktree,
+                force: false,
+            },
         }
-        Effect::None
     }
 
-    /// `x` on a selected row asks the caller to classify and kill it. A row
-    /// that is already closing, or no selection at all, does nothing.
-    fn request_kill(&self, name: Option<String>) -> Effect {
-        match name {
-            Some(name) if !self.is_closing(&name) => Effect::RequestKill(name),
-            _ => Effect::None,
+    /// `x` on a selected row asks the caller to classify and kill it. When
+    /// an earlier classification found the session not safe (see
+    /// `finish_classify`), `x` opens the kill prompt with that tier and
+    /// reason instead. A row that is already closing, or no selection at
+    /// all, does nothing.
+    fn request_kill(&mut self, name: Option<String>) -> Effect {
+        let Some(name) = name.filter(|n| !self.is_closing(n)) else {
+            return Effect::None;
+        };
+        match self.kill_refused.get(&name).cloned() {
+            Some((tier, reason)) => {
+                self.arm_confirm_kill(name, tier, reason);
+                Effect::None
+            }
+            None => Effect::RequestKill(name),
         }
     }
 
@@ -907,29 +947,15 @@ impl App {
         }
     }
 
-    /// For a plain removal, `y`/`Y` confirms and any other key cancels. For a
-    /// forced removal (the popup shown after git refused a dirty worktree),
-    /// `x`/`X` confirms, `c`/`C`/esc cancels, and every other key is ignored
-    /// so a stray `y` cannot force a delete. Confirming or cancelling clears
-    /// the pending removal and returns to `Normal`.
+    /// Keys in the force-delete popup. `y`/`Y` confirms a forced removal,
+    /// and `n`/`N`/`c`/`C`/esc cancel. Every other key is ignored, so the `x`
+    /// and `j` the user taps to delete rows cannot force a delete by
+    /// accident. Confirming or cancelling clears the pending removal and
+    /// returns to `Normal`; the refusal stays recorded, so the next `x`
+    /// reopens the popup.
     fn handle_confirm_remove_key(&mut self, key: Key) -> Effect {
-        if self.pending_remove.as_ref().is_some_and(|p| p.force) {
-            return self.handle_force_remove_key(key);
-        }
-        let pending = self.pending_remove.take();
-        self.mode = Mode::Normal;
-        match (key, pending) {
-            (Key::Char('y') | Key::Char('Y'), Some(p)) => Effect::RemoveWorktree {
-                worktree: p.worktree,
-                force: p.force,
-            },
-            _ => Effect::None,
-        }
-    }
-
-    fn handle_force_remove_key(&mut self, key: Key) -> Effect {
         match key {
-            Key::Char('x') | Key::Char('X') => {
+            Key::Char('y') | Key::Char('Y') => {
                 self.mode = Mode::Normal;
                 match self.pending_remove.take() {
                     Some(p) => Effect::RemoveWorktree {
@@ -939,7 +965,7 @@ impl App {
                     None => Effect::None,
                 }
             }
-            Key::Char('c') | Key::Char('C') | Key::Esc => {
+            Key::Char('n') | Key::Char('N') | Key::Char('c') | Key::Char('C') | Key::Esc => {
                 self.mode = Mode::Normal;
                 self.pending_remove = None;
                 Effect::None
@@ -1936,6 +1962,81 @@ mod tests {
         );
     }
 
+    #[test]
+    fn safe_classification_keeps_the_row_closing_and_asks_for_the_kill() {
+        let mut app = flat_app(rows(&["alpha", "beta"]));
+        app.mark_closing("alpha".to_string());
+        assert!(app.finish_classify("alpha", KillTier::Safe, String::new()));
+        assert!(app.is_closing("alpha"));
+        assert_eq!(app.mode(), Mode::Normal);
+    }
+
+    #[test]
+    fn unsafe_classification_unstrikes_the_row_and_the_next_x_opens_the_prompt() {
+        for tier in [KillTier::LiveRun, KillTier::RootSession, KillTier::Unknown] {
+            let mut app = flat_app(rows(&["alpha", "beta"]));
+            app.mark_closing("alpha".to_string());
+            assert!(!app.finish_classify("alpha", tier, "busy".to_string()));
+            assert!(!app.is_closing("alpha"), "{tier:?}");
+            // The result can arrive while the user presses other keys, so no
+            // prompt opens by itself.
+            assert_eq!(app.mode(), Mode::Normal, "{tier:?}");
+            assert!(app.pending_kill().is_none());
+
+            assert_eq!(app.handle_key(Key::Char('x')), Effect::None, "{tier:?}");
+            assert_eq!(app.mode(), Mode::ConfirmKill);
+            let pending = app.pending_kill().unwrap();
+            assert_eq!(pending.name, "alpha");
+            assert_eq!(pending.tier, tier);
+            assert_eq!(pending.reason, "busy");
+            assert_eq!(
+                app.handle_key(Key::Char('y')),
+                Effect::Kill("alpha".to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn cancelling_the_kill_prompt_keeps_the_classification_for_the_next_x() {
+        let mut app = flat_app(rows(&["alpha", "beta"]));
+        app.finish_classify("alpha", KillTier::LiveRun, "busy".to_string());
+        app.handle_key(Key::Char('x'));
+        assert_eq!(app.handle_key(Key::Char('n')), Effect::None);
+        assert_eq!(app.handle_key(Key::Char('x')), Effect::None);
+        assert_eq!(app.mode(), Mode::ConfirmKill);
+        // Other rows still classify in the background.
+        app.handle_key(Key::Esc);
+        app.handle_key(Key::Char('j'));
+        assert_eq!(
+            app.handle_key(Key::Char('x')),
+            Effect::RequestKill("beta".to_string())
+        );
+    }
+
+    #[test]
+    fn set_rows_drops_classifications_for_sessions_no_longer_listed() {
+        let mut app = flat_app(rows(&["alpha", "beta"]));
+        app.finish_classify("alpha", KillTier::LiveRun, "busy".to_string());
+        app.set_rows(rows(&["beta"]));
+        app.set_rows(rows(&["alpha", "beta"]));
+        assert_eq!(
+            app.handle_key(Key::Char('x')),
+            Effect::RequestKill("alpha".to_string())
+        );
+    }
+
+    #[test]
+    fn unmark_closing_lets_x_request_the_kill_again() {
+        let mut app = flat_app(rows(&["alpha"]));
+        app.mark_closing("alpha".to_string());
+        app.unmark_closing("alpha");
+        assert!(!app.is_closing("alpha"));
+        assert_eq!(
+            app.handle_key(Key::Char('x')),
+            Effect::RequestKill("alpha".to_string())
+        );
+    }
+
     // --- sessionless worktrees in the drilled list ---
 
     fn wt(path: &str, missing: bool) -> LinkedWorktree {
@@ -2026,19 +2127,11 @@ mod tests {
     }
 
     #[test]
-    fn x_on_worktree_arms_confirm_remove_and_y_removes_without_force() {
+    fn x_on_worktree_removes_without_force_and_without_a_prompt() {
         let mut app = worktree_app();
         select_drill(&mut app, 2);
-        assert_eq!(app.handle_key(Key::Char('x')), Effect::None);
-        assert_eq!(app.mode(), Mode::ConfirmRemove);
-        let pending = app.pending_remove().unwrap();
-        assert!(!pending.force);
-        assert_eq!(pending.reason, "");
-        assert_eq!(pending.worktree.path, std::path::PathBuf::from("/wt/a"));
-
-        let effect = app.handle_key(Key::Char('y'));
         assert_eq!(
-            effect,
+            app.handle_key(Key::Char('x')),
             Effect::RemoveWorktree {
                 worktree: wt("/wt/a", false),
                 force: false
@@ -2049,14 +2142,14 @@ mod tests {
     }
 
     #[test]
-    fn confirm_remove_cancels_on_any_other_key() {
+    fn x_on_missing_worktree_clears_it_without_a_prompt() {
         let mut app = worktree_app();
-        select_drill(&mut app, 2);
-        app.handle_key(Key::Char('x'));
-        assert_eq!(app.handle_key(Key::Char('n')), Effect::None);
+        select_drill(&mut app, 3);
+        assert!(matches!(
+            app.handle_key(Key::Char('x')),
+            Effect::RemoveWorktree { force: false, .. }
+        ));
         assert_eq!(app.mode(), Mode::Normal);
-        assert!(app.pending_remove().is_none());
-        assert_eq!(app.view(), View::Drilled);
     }
 
     #[test]
@@ -2072,16 +2165,16 @@ mod tests {
         assert_eq!(app.handle_key(Key::Char('x')), Effect::None);
         assert_eq!(app.mode(), Mode::ConfirmRemove);
         let pending = app.pending_remove().unwrap();
-        assert!(pending.force);
         assert_eq!(pending.reason, "dirty");
-        // The force popup takes only X (delete) and C/esc (cancel); stray
-        // keys, including y and n, leave it open.
-        for key in [Key::Char('y'), Key::Char('n'), Key::Char('j'), Key::Enter] {
-            assert_eq!(app.handle_key(key), Effect::None);
-            assert_eq!(app.mode(), Mode::ConfirmRemove);
+        // The force popup takes only y (delete) and n/c/esc (cancel). Stray
+        // keys, including the x and j the user taps to delete rows, leave
+        // it open.
+        for key in [Key::Char('x'), Key::Char('X'), Key::Char('j'), Key::Enter] {
+            assert_eq!(app.handle_key(key), Effect::None, "{key:?}");
+            assert_eq!(app.mode(), Mode::ConfirmRemove, "{key:?}");
         }
         assert_eq!(
-            app.handle_key(Key::Char('X')),
+            app.handle_key(Key::Char('y')),
             Effect::RemoveWorktree {
                 worktree: wt("/wt/a", false),
                 force: true
@@ -2091,9 +2184,12 @@ mod tests {
     }
 
     #[test]
-    fn force_popup_accepts_lowercase_x_and_cancels_on_c_or_esc() {
+    fn force_popup_confirms_on_y_and_cancels_on_n_c_or_esc() {
         for (key, expect_remove) in [
-            (Key::Char('x'), true),
+            (Key::Char('y'), true),
+            (Key::Char('Y'), true),
+            (Key::Char('n'), false),
+            (Key::Char('N'), false),
             (Key::Char('c'), false),
             (Key::Char('C'), false),
             (Key::Esc, false),
@@ -2114,6 +2210,20 @@ mod tests {
     }
 
     #[test]
+    fn arm_force_remove_opens_the_popup_and_remembers_the_refusal() {
+        let mut app = worktree_app();
+        select_drill(&mut app, 2);
+        app.arm_force_remove(wt("/wt/a", false), "has changes".to_string());
+        assert_eq!(app.mode(), Mode::ConfirmRemove);
+        assert_eq!(app.pending_remove().unwrap().reason, "has changes");
+        app.handle_key(Key::Esc);
+        assert_eq!(app.mode(), Mode::Normal);
+        // x reopens the popup without asking git again.
+        assert_eq!(app.handle_key(Key::Char('x')), Effect::None);
+        assert_eq!(app.pending_remove().unwrap().reason, "has changes");
+    }
+
+    #[test]
     fn declining_the_force_prompt_keeps_the_refusal_for_the_next_x() {
         let mut app = worktree_app();
         select_drill(&mut app, 2);
@@ -2122,7 +2232,8 @@ mod tests {
         assert_eq!(app.handle_key(Key::Char('c')), Effect::None);
         assert_eq!(app.mode(), Mode::Normal);
         app.handle_key(Key::Char('x'));
-        assert!(app.pending_remove().unwrap().force);
+        assert_eq!(app.mode(), Mode::ConfirmRemove);
+        assert_eq!(app.pending_remove().unwrap().reason, "dirty");
     }
 
     #[test]
@@ -2136,8 +2247,11 @@ mod tests {
         info.insert("p".to_string(), vec![wt("/wt/a", false)]);
         app.set_worktrees(info);
         select_drill(&mut app, 2);
-        app.handle_key(Key::Char('x'));
-        assert!(!app.pending_remove().unwrap().force);
+        assert!(matches!(
+            app.handle_key(Key::Char('x')),
+            Effect::RemoveWorktree { force: false, .. }
+        ));
+        assert!(app.pending_remove().is_none());
     }
 
     #[test]

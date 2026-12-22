@@ -39,8 +39,14 @@ const DRILLED_HELP: &str =
     "SESSIONS — j/k:move | enter:switch/restore | x:kill/delete | o:pr | r:refresh | h/esc:back | t:flat | q:quit";
 const INSERT_HELP: &str = "INSERT — type to filter | enter:switch | esc:normal mode";
 const CONFIRM_HELP: &str = "y=kill  any other key=cancel";
-const CONFIRM_REMOVE_HELP: &str = "y=delete  any other key=cancel";
-const FORCE_REMOVE_HELP: &str = "X=delete anyway  C/esc=cancel";
+const FORCE_REMOVE_HELP: &str = "y=delete anyway  n/esc=cancel";
+
+/// How long `x` on a sessionless worktree waits for the dirty check before it
+/// gives up and lets the removal finish in the background.
+const DIRTY_CHECK_DEADLINE: Duration = Duration::from_millis(150);
+
+/// Reason shown in the force popup when the dirty check finds changes.
+const DIRTY_REASON: &str = "the worktree has modified or untracked files";
 
 /// Redraw interval keeps the AGE column current between keypresses.
 const AGE_REDRAW_INTERVAL: Duration = Duration::from_secs(5);
@@ -169,14 +175,11 @@ pub fn run(tmux: &Tmux) -> io::Result<()> {
 /// refresh replaces it with the receiver from the reload, if the reload
 /// started a hook.
 ///
-/// A worktree removal (`Effect::RemoveWorktree`) runs `worktree::remove` on a
-/// thread and reports through a channel the loop drains on every wake. The
-/// loop polls on the fast interval while any removal is in flight. After a
-/// success the row stays struck through until the next refresh, so rows do
-/// not move while the user marks others. When git refuses a plain remove
-/// because the worktree is dirty, the loop records the refusal and shows
-/// git's reason in the prompt line; the next `x` on that row opens the force
-/// confirmation. Any other failure shows in the prompt line. A restore (`Effect::Restore`) starts a
+/// A worktree removal (`Effect::RemoveWorktree`) runs on a thread; see
+/// `Removals`. The loop drains finished removals on every wake and polls on
+/// the fast interval while any removal is in flight. After a success the row
+/// stays struck through until the next refresh, so rows do not move while
+/// the user marks others. A restore (`Effect::Restore`) starts a
 /// detached session in the worktree and returns its name, so the caller
 /// switches to it like a plain switch.
 fn event_loop(
@@ -188,13 +191,11 @@ fn event_loop(
 ) -> io::Result<Option<String>> {
     let mut status_rx = Some(status_rx);
     let mut hook_rx = hook_rx;
-    let (remove_tx, remove_rx) = mpsc::channel::<RemoveOutcome>();
-    let mut removals_in_flight = 0usize;
+    let mut removals = Removals::new();
+    let mut classifications = Classifications::new();
     loop {
-        while let Ok((worktree, force, result)) = remove_rx.try_recv() {
-            removals_in_flight = removals_in_flight.saturating_sub(1);
-            finish_removal(app, worktree, force, result);
-        }
+        removals.drain(app);
+        classifications.drain(app);
         if let Some(rx) = &status_rx {
             loop {
                 match rx.try_recv() {
@@ -219,7 +220,11 @@ fn event_loop(
         }
         terminal.draw(|f| draw(f, app))?;
 
-        let interval = if status_rx.is_some() || hook_rx.is_some() || removals_in_flight > 0 {
+        let interval = if status_rx.is_some()
+            || hook_rx.is_some()
+            || removals.in_flight > 0
+            || classifications.in_flight > 0
+        {
             STATUS_POLL_INTERVAL
         } else {
             AGE_REDRAW_INTERVAL
@@ -252,12 +257,7 @@ fn event_loop(
                 if tmux.current_session_name().as_deref() == Some(name.as_str()) {
                     continue;
                 }
-                let classification = kill_safety::classify(&name);
-                if classification.tier == KillTier::Safe {
-                    start_background_kill(app, name);
-                } else {
-                    app.arm_confirm_kill(name, classification.tier, classification.reason);
-                }
+                classifications.start(app, name);
             }
             Effect::OpenPr(name) => match tmux.session_path(&name) {
                 None => app.set_status_message(format!("pr: no path for session '{name}'")),
@@ -280,23 +280,91 @@ fn event_loop(
                 }
                 app.set_status_message(format!("restore: cannot start session '{name}'"));
             }
-            Effect::RemoveWorktree { worktree, force } => {
-                app.mark_removing(worktree.path.clone());
-                removals_in_flight += 1;
-                let tx = remove_tx.clone();
-                std::thread::spawn(move || {
-                    let result = worktree::remove(&worktree, force);
-                    let _ = tx.send((worktree, force, result));
-                });
-            }
+            Effect::RemoveWorktree { worktree, force } => removals.start(app, worktree, force),
             Effect::None => {}
         }
     }
 }
 
-/// Result of one background worktree removal: the worktree, whether it was
-/// forced, and git's outcome.
-type RemoveOutcome = (LinkedWorktree, bool, Result<(), RemoveError>);
+/// Result of one background worktree removal: its request id, the worktree,
+/// whether it was forced, and git's outcome.
+type RemoveOutcome = (u64, LinkedWorktree, bool, Result<(), RemoveError>);
+
+/// Background worktree removals started by `x` on a sessionless row.
+///
+/// A plain remove of an existing worktree first checks for changes with
+/// `worktree::has_changes`. `start` waits up to `DIRTY_CHECK_DEADLINE` for
+/// that check, so the result still belongs to the user's own `x`:
+/// - Clean: the row is struck through at once and git removes it on the
+///   thread.
+/// - Changed: the force popup opens and nothing is removed.
+/// - No answer in time: the row is struck through and the thread carries on.
+///   If it then finds changes, the outcome is a `Dirty` refusal and
+///   `finish_removal` unstrikes the row, so the next `x` opens the popup.
+///
+/// Every request gets an id. Only ids in `tracked` reach `finish_removal`.
+/// The thread of a request that opened the popup also reports a refusal,
+/// and that report must not undo a forced removal the user confirms later.
+struct Removals {
+    tx: mpsc::Sender<RemoveOutcome>,
+    rx: Receiver<RemoveOutcome>,
+    in_flight: usize,
+    tracked: std::collections::HashSet<u64>,
+    next_id: u64,
+}
+
+impl Removals {
+    fn new() -> Self {
+        let (tx, rx) = mpsc::channel();
+        Removals {
+            tx,
+            rx,
+            in_flight: 0,
+            tracked: std::collections::HashSet::new(),
+            next_id: 0,
+        }
+    }
+
+    /// Starts removing `worktree` on a thread; see the type docs.
+    fn start(&mut self, app: &mut App, worktree: LinkedWorktree, force: bool) {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.in_flight += 1;
+        let check = !force && !worktree.missing;
+        let (check_tx, check_rx) = mpsc::channel::<bool>();
+        let tx = self.tx.clone();
+        let wt = worktree.clone();
+        std::thread::spawn(move || {
+            if check {
+                let dirty = worktree::has_changes(&wt) == Ok(true);
+                let _ = check_tx.send(dirty);
+                if dirty {
+                    let refusal = Err(RemoveError::Dirty(DIRTY_REASON.to_string()));
+                    let _ = tx.send((id, wt, force, refusal));
+                    return;
+                }
+            }
+            let result = worktree::remove(&wt, force);
+            let _ = tx.send((id, wt, force, result));
+        });
+        if check && check_rx.recv_timeout(DIRTY_CHECK_DEADLINE) == Ok(true) {
+            app.arm_force_remove(worktree, DIRTY_REASON.to_string());
+            return;
+        }
+        self.tracked.insert(id);
+        app.mark_removing(worktree.path);
+    }
+
+    /// Applies every finished removal that is still tracked.
+    fn drain(&mut self, app: &mut App) {
+        while let Ok((id, worktree, force, result)) = self.rx.try_recv() {
+            self.in_flight = self.in_flight.saturating_sub(1);
+            if self.tracked.remove(&id) {
+                finish_removal(app, worktree, force, result);
+            }
+        }
+    }
+}
 
 /// Applies a finished removal. A refused plain remove of a dirty worktree is
 /// recorded with `App::mark_refused`, and git's reason goes to the prompt
@@ -319,6 +387,64 @@ fn finish_removal(
         Err(RemoveError::Dirty(msg)) | Err(RemoveError::Other(msg)) => {
             app.finish_remove(&worktree.path, false);
             app.set_status_message(format!("delete: {msg}"));
+        }
+    }
+}
+
+/// Kill-safety checks started by `x` on a session row.
+///
+/// `tm runs kill-safety` can take seconds, because `tm` asks GitHub about the
+/// session's pull request. `start` marks the row closing at once, so it is
+/// struck through, and runs the check on a thread. `drain` applies each
+/// result with `App::finish_classify`: a safe session is killed in a
+/// detached process, and any other tier unstrikes the row and says on the
+/// prompt line to press `x` again, which opens the kill prompt. If the popup
+/// closes before a check finishes, nothing is killed.
+struct Classifications {
+    tx: mpsc::Sender<(String, kill_safety::Classification)>,
+    rx: Receiver<(String, kill_safety::Classification)>,
+    in_flight: usize,
+}
+
+impl Classifications {
+    fn new() -> Self {
+        let (tx, rx) = mpsc::channel();
+        Classifications {
+            tx,
+            rx,
+            in_flight: 0,
+        }
+    }
+
+    /// Marks `name` closing and classifies it on a thread.
+    fn start(&mut self, app: &mut App, name: String) {
+        app.mark_closing(name.clone());
+        self.in_flight += 1;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let classification = kill_safety::classify(&name);
+            let _ = tx.send((name, classification));
+        });
+    }
+
+    /// Applies every finished classification; see the type docs.
+    fn drain(&mut self, app: &mut App) {
+        while let Ok((name, c)) = self.rx.try_recv() {
+            self.in_flight = self.in_flight.saturating_sub(1);
+            let label = tier_label(c.tier);
+            let note = if c.reason.is_empty() {
+                label.to_string()
+            } else {
+                format!("{label}: {}", c.reason)
+            };
+            if app.finish_classify(&name, c.tier, c.reason) {
+                if let Err(msg) = actions::spawn_kill(&name) {
+                    app.unmark_closing(&name);
+                    app.set_status_message(msg);
+                }
+            } else {
+                app.set_status_message(format!("kill '{name}': {note}; press x again to confirm"));
+            }
         }
     }
 }
@@ -387,11 +513,11 @@ fn draw_at(frame: &mut Frame, app: &App, now: u64) {
 }
 
 /// Draws the force-delete popup over the screen when a forced removal is
-/// pending. It names the worktree, shows git's refusal, and spells out the
-/// only two keys the popup accepts, so the user sees why a plain delete did
-/// not happen and what `X` will do.
+/// pending. It names the worktree, shows why a plain delete cannot remove
+/// it, and spells out the only keys the popup accepts, so the user sees what
+/// `y` will do.
 fn draw_force_remove_popup(frame: &mut Frame, area: Rect, app: &App) {
-    let Some(pending) = app.pending_remove().filter(|p| p.force) else {
+    let Some(pending) = app.pending_remove() else {
         return;
     };
     let base = worktree_basename(&pending.worktree.path);
@@ -401,14 +527,14 @@ fn draw_force_remove_popup(frame: &mut Frame, area: Rect, app: &App) {
         pending.reason.clone()
     };
     let lines = [
-        format!("git refused to delete '{base}':"),
+        format!("git will not delete '{base}' without --force:"),
         String::new(),
         reason,
         String::new(),
         "Deleting it anyway runs git worktree remove --force,".to_string(),
         "and those changes are lost.".to_string(),
         String::new(),
-        "[X] Delete anyway    [C] Cancel".to_string(),
+        "[Y] Delete anyway    [N] Cancel".to_string(),
     ];
 
     let width = area.width.saturating_sub(4).min(72);
@@ -440,8 +566,7 @@ fn draw_force_remove_popup(frame: &mut Frame, area: Rect, app: &App) {
 fn draw_help_line(frame: &mut Frame, area: Rect, app: &App) {
     let text = match app.mode() {
         Mode::ConfirmKill => CONFIRM_HELP,
-        Mode::ConfirmRemove if app.pending_remove().is_some_and(|p| p.force) => FORCE_REMOVE_HELP,
-        Mode::ConfirmRemove => CONFIRM_REMOVE_HELP,
+        Mode::ConfirmRemove => FORCE_REMOVE_HELP,
         Mode::Insert => INSERT_HELP,
         Mode::TileSearch => TILE_SEARCH_HELP,
         Mode::Normal => match app.view() {
@@ -490,13 +615,7 @@ fn confirm_kill_prompt(app: &App) -> String {
     let Some(pending) = app.pending_kill() else {
         return String::new();
     };
-    let label = match pending.tier {
-        KillTier::LiveRun => "live run",
-        KillTier::RootSession => "root session",
-        // Safe never arms a confirmation; grouped with Unknown only so the
-        // match stays exhaustive.
-        KillTier::Unknown | KillTier::Safe => "unclassified",
-    };
+    let label = tier_label(pending.tier);
     if pending.reason.is_empty() {
         format!("Kill '{}' + worktree? [{}]", pending.name, label)
     } else {
@@ -507,20 +626,25 @@ fn confirm_kill_prompt(app: &App) -> String {
     }
 }
 
-/// Builds the confirmation question for the armed pending worktree removal,
-/// e.g. `Delete worktree 'wt-1'?`. A forced removal appends git's reason,
-/// and nothing is appended when the reason is empty.
+/// Display label for a kill-safety tier. `Safe` never needs a confirmation;
+/// it is grouped with `Unknown` only so the match stays exhaustive.
+fn tier_label(tier: KillTier) -> &'static str {
+    match tier {
+        KillTier::LiveRun => "live run",
+        KillTier::RootSession => "root session",
+        KillTier::Unknown | KillTier::Safe => "unclassified",
+    }
+}
+
+/// Builds the prompt line for the force-delete popup, e.g.
+/// `Force delete worktree 'wt-1'?`.
 fn confirm_remove_prompt(app: &App) -> String {
-    let Some(pending) = app.pending_remove() else {
-        return String::new();
-    };
-    let base = worktree_basename(&pending.worktree.path);
-    if pending.force {
-        format!("Force delete worktree '{base}'?")
-    } else if pending.worktree.missing {
-        format!("Clear missing worktree '{base}'?")
-    } else {
-        format!("Delete worktree '{base}'?")
+    match app.pending_remove() {
+        Some(pending) => format!(
+            "Force delete worktree '{}'?",
+            worktree_basename(&pending.worktree.path)
+        ),
+        None => String::new(),
     }
 }
 
@@ -2090,7 +2214,7 @@ mod tests {
         );
         let (_, text) = draw_text(&app);
         assert!(
-            !text.contains("[X] Delete anyway"),
+            !text.contains("[Y] Delete anyway"),
             "no popup before x:\n{text}"
         );
 
@@ -2101,34 +2225,17 @@ mod tests {
             text.contains("contains modified or untracked files"),
             "{text}"
         );
-        assert!(text.contains("[X] Delete anyway"), "{text}");
-        assert!(text.contains("[C] Cancel"), "{text}");
+        assert!(text.contains("[Y] Delete anyway"), "{text}");
+        assert!(text.contains("[N] Cancel"), "{text}");
         assert!(text.contains(FORCE_REMOVE_HELP), "{text}");
 
-        app.handle_key(Key::Char('c'));
+        app.handle_key(Key::Char('n'));
         let (_, text) = draw_text(&app);
-        assert!(!text.contains("[X] Delete anyway"), "{text}");
+        assert!(!text.contains("[Y] Delete anyway"), "{text}");
     }
 
     #[test]
-    fn confirm_remove_prompts_render() {
-        let mut app = app_with_worktrees();
-        app.handle_key(Key::Char('j'));
-        app.handle_key(Key::Char('x'));
-        let (_, text) = draw_text(&app);
-        assert!(text.contains("Delete worktree 'clean-one'?"), "{text}");
-        assert!(text.contains(CONFIRM_REMOVE_HELP));
-
-        let mut app = app_with_worktrees();
-        app.handle_key(Key::Char('j'));
-        app.handle_key(Key::Char('j'));
-        app.handle_key(Key::Char('x'));
-        let (_, text) = draw_text(&app);
-        assert!(
-            text.contains("Clear missing worktree 'gone-two'?"),
-            "{text}"
-        );
-
+    fn force_remove_prompt_renders() {
         let mut app = app_with_worktrees();
         app.handle_key(Key::Char('j'));
         app.mark_refused(

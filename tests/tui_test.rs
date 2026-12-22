@@ -1022,6 +1022,58 @@ fn kill_removes_session_worktree_directory_and_worktree_registration_when_tier_i
 }
 
 #[test]
+fn slow_kill_safety_check_does_not_freeze_the_picker() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let server = TestServer::new("killslowtm");
+
+    // A `tm` that takes 3s, the way the real one does while it asks GitHub
+    // about the session's pull request.
+    let stub_dir = stub_tm_dir("kill-slow-stub", "sleep 3\necho safe\necho merged\nexit 0");
+
+    let dir_target = fresh_dir("killslowtm-target");
+    let dir_host = fresh_dir("killslowtm-host");
+    server.new_session("slow-target", &dir_target, &["sh"]);
+    let argv = pckr_argv_with_stub(&server.socket, &stub_dir);
+    let argv_ref: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
+    server.new_session("pckr-host", &dir_host, &argv_ref);
+
+    enter_flat_view(&server, "pckr-host");
+    wait_for(
+        DEFAULT_TIMEOUT,
+        || server.capture_pane("pckr-host"),
+        |t| t.contains("slow-target"),
+    );
+
+    server.send_literal("pckr-host", "j");
+    server.send_literal("pckr-host", "x");
+    // The picker still answers keys while the check runs: i enters INSERT
+    // mode well before tm returns.
+    server.send_literal("pckr-host", "i");
+    wait_for(
+        Duration::from_millis(1500),
+        || server.capture_pane("pckr-host"),
+        |t| t.contains("[I] filter >"),
+    );
+    assert!(
+        server.session_names().contains(&"slow-target".to_string()),
+        "nothing is killed before the check says safe"
+    );
+    server.send_key("pckr-host", "Escape");
+
+    // Once tm says safe, the session is killed with no prompt.
+    wait_for(
+        DEFAULT_TIMEOUT,
+        || server.session_names().join(","),
+        |names| !names.split(',').any(|n| n == "slow-target"),
+    );
+    assert!(!server
+        .capture_pane("pckr-host")
+        .contains("any other key=cancel"));
+
+    server.send_key("pckr-host", "q");
+}
+
+#[test]
 fn kill_runs_in_background_so_several_sessions_close_without_waiting() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let server = TestServer::new("killbg");
@@ -1140,6 +1192,18 @@ fn kill_prompts_and_respects_decline_then_confirm_when_tier_is_live_run() {
     server.send_literal("pckr-host", "j");
     server.send_literal("pckr-host", "x");
 
+    // The check runs in the background. A tier that is not safe unstrikes
+    // the row and asks for a second x instead of opening a prompt by itself.
+    wait_for(
+        DEFAULT_TIMEOUT,
+        || server.capture_pane("pckr-host"),
+        |t| t.contains("press x again to confirm") && t.contains("live run"),
+    );
+    assert!(!server
+        .capture_pane("pckr-host")
+        .contains("any other key=cancel"));
+    server.send_literal("pckr-host", "x");
+
     let text = wait_for(
         DEFAULT_TIMEOUT,
         || server.capture_pane("pckr-host"),
@@ -1246,6 +1310,18 @@ fn kill_prompts_with_root_session_label_and_escape_cancels() {
     server.send_literal("pckr-host", "j");
     server.send_literal("pckr-host", "x");
 
+    // The check runs in the background. A tier that is not safe unstrikes
+    // the row and asks for a second x instead of opening a prompt by itself.
+    wait_for(
+        DEFAULT_TIMEOUT,
+        || server.capture_pane("pckr-host"),
+        |t| t.contains("press x again to confirm") && t.contains("root session"),
+    );
+    assert!(!server
+        .capture_pane("pckr-host")
+        .contains("any other key=cancel"));
+    server.send_literal("pckr-host", "x");
+
     let text = wait_for(
         DEFAULT_TIMEOUT,
         || server.capture_pane("pckr-host"),
@@ -1303,6 +1379,18 @@ fn kill_defaults_to_unclassified_label_when_tm_fails() {
     );
 
     server.send_literal("pckr-host", "j");
+    server.send_literal("pckr-host", "x");
+
+    // The check runs in the background. A tier that is not safe unstrikes
+    // the row and asks for a second x instead of opening a prompt by itself.
+    wait_for(
+        DEFAULT_TIMEOUT,
+        || server.capture_pane("pckr-host"),
+        |t| t.contains("press x again to confirm") && t.contains("unclassified"),
+    );
+    assert!(!server
+        .capture_pane("pckr-host")
+        .contains("any other key=cancel"));
     server.send_literal("pckr-host", "x");
 
     let text = wait_for(
@@ -2600,49 +2688,37 @@ fn drilled_list_deletes_sessionless_worktrees() {
     assert_eq!(missing.len(), 1);
     assert!(missing[0].contains("wt-4-missing"));
 
-    // a. Clean worktree: one y.
+    // a. Clean worktree: x deletes it with no prompt.
     server.send_literal(host, "jj");
     server.send_literal(host, "x");
-    wait_for(DEFAULT_TIMEOUT, capture, |t| {
-        t.contains("Delete worktree 'wt-2-clean'?")
-    });
-    server.send_literal(host, "y");
     wait_for(
         DEFAULT_TIMEOUT,
         || worktree_list(&repo),
         |l| !l.contains("wt-2-clean"),
     );
     assert!(!wt2.exists(), "clean worktree dir must be gone");
+    assert!(!capture().contains("Force delete worktree"));
     // The deleted row stays listed (struck through) until the next refresh,
     // so the cursor stays on it and the rows below do not shift. x on it does
     // nothing.
     server.send_literal(host, "x");
     std::thread::sleep(Duration::from_millis(300));
-    assert!(!capture().contains("Delete worktree"));
+    assert!(!capture().contains("Force delete worktree"));
     assert!(capture().contains("wt-2-clean"));
     server.send_literal(host, "j");
 
-    // b. Dirty worktree: git refuses, second prompt, n keeps it.
-    server.send_literal(host, "x");
-    wait_for(DEFAULT_TIMEOUT, capture, |t| {
-        t.contains("Delete worktree 'wt-3-dirty'?")
-    });
-    server.send_literal(host, "y");
-    // git's refusal goes to the status line; no prompt opens by itself.
-    wait_for(DEFAULT_TIMEOUT, capture, |t| {
-        t.contains("modified or untracked") && t.contains("press x again to force")
-    });
-    assert!(!capture().contains("Force delete worktree"));
+    // b. Dirty worktree: x opens the force popup at once.
     server.send_literal(host, "x");
     wait_for(DEFAULT_TIMEOUT, capture, |t| {
         t.contains("Force delete worktree 'wt-3-dirty'?") && t.contains("modified or untracked")
     });
-    assert!(capture().contains("[X] Delete anyway"));
-    // A stray y does not force the delete; C cancels.
-    server.send_literal(host, "y");
+    assert!(capture().contains("[Y] Delete anyway"));
+    // The x and j the user taps to delete rows do not force the delete; n
+    // cancels.
+    server.send_literal(host, "xjx");
     std::thread::sleep(Duration::from_millis(300));
-    assert!(capture().contains("[X] Delete anyway"));
-    server.send_literal(host, "c");
+    assert!(capture().contains("[Y] Delete anyway"));
+    server.send_literal(host, "n");
     wait_for(DEFAULT_TIMEOUT, capture, |t| {
         !t.contains("Force delete worktree") && t.contains("SESSIONS —")
     });
@@ -2653,12 +2729,12 @@ fn drilled_list_deletes_sessionless_worktrees() {
     );
     assert!(worktree_list(&repo).contains("wt-3-dirty"));
 
-    // The refusal is remembered, so x goes straight to the force prompt.
+    // x reopens the popup, and y forces the delete.
     server.send_literal(host, "x");
     wait_for(DEFAULT_TIMEOUT, capture, |t| {
         t.contains("Force delete worktree 'wt-3-dirty'?")
     });
-    server.send_literal(host, "X");
+    server.send_literal(host, "y");
     wait_for(
         DEFAULT_TIMEOUT,
         || worktree_list(&repo),
@@ -2668,15 +2744,10 @@ fn drilled_list_deletes_sessionless_worktrees() {
         !wt3.exists(),
         "forced delete must remove the dirty worktree"
     );
-    assert!(!worktree_list(&repo).contains("wt-3-dirty"));
 
-    // c. Missing worktree: clear the admin entry.
+    // c. Missing worktree: x clears the admin entry with no prompt.
     server.send_literal(host, "j");
     server.send_literal(host, "x");
-    wait_for(DEFAULT_TIMEOUT, capture, |t| {
-        t.contains("Clear missing worktree 'wt-4-missing'?")
-    });
-    server.send_literal(host, "y");
     wait_for(
         DEFAULT_TIMEOUT,
         || worktree_list(&repo),
