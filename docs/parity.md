@@ -263,9 +263,11 @@ clears the search (it does nothing when no tile matches), and `esc` cancels
 the search and selects the project that was selected before `/`.
 The drilled list also shows the project's sessionless worktrees as dimmed rows
 after the session rows, with restore on `enter` and delete on `x`. Delete runs
-plain `git worktree remove`. If git refuses a dirty worktree, a second
-confirmation runs `--force`; this applies only to those rows. The kill flow for
-session rows is unchanged and still never forces.
+plain `git worktree remove`. A deleted row stays listed, struck through, until
+the next refresh. If git refuses a dirty worktree, pckr shows git's reason on
+the prompt line and opens no prompt by itself; the next `x` on that row opens a
+popup where `X` runs `--force` and `C`/`esc` cancels. Force applies only to
+those rows. The kill flow for session rows is unchanged and still never forces.
 
 ## Environment
 

@@ -2628,10 +2628,21 @@ fn drilled_list_deletes_sessionless_worktrees() {
         t.contains("Delete worktree 'wt-3-dirty'?")
     });
     server.send_literal(host, "y");
+    // git's refusal goes to the status line; no prompt opens by itself.
+    wait_for(DEFAULT_TIMEOUT, capture, |t| {
+        t.contains("modified or untracked") && t.contains("press x again to force")
+    });
+    assert!(!capture().contains("Force delete worktree"));
+    server.send_literal(host, "x");
     wait_for(DEFAULT_TIMEOUT, capture, |t| {
         t.contains("Force delete worktree 'wt-3-dirty'?") && t.contains("modified or untracked")
     });
-    server.send_literal(host, "n");
+    assert!(capture().contains("[X] Delete anyway"));
+    // A stray y does not force the delete; C cancels.
+    server.send_literal(host, "y");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(capture().contains("[X] Delete anyway"));
+    server.send_literal(host, "c");
     wait_for(DEFAULT_TIMEOUT, capture, |t| {
         !t.contains("Force delete worktree") && t.contains("SESSIONS —")
     });
@@ -2642,16 +2653,12 @@ fn drilled_list_deletes_sessionless_worktrees() {
     );
     assert!(worktree_list(&repo).contains("wt-3-dirty"));
 
-    // Now force it with two y presses.
+    // The refusal is remembered, so x goes straight to the force prompt.
     server.send_literal(host, "x");
-    wait_for(DEFAULT_TIMEOUT, capture, |t| {
-        t.contains("Delete worktree 'wt-3-dirty'?")
-    });
-    server.send_literal(host, "y");
     wait_for(DEFAULT_TIMEOUT, capture, |t| {
         t.contains("Force delete worktree 'wt-3-dirty'?")
     });
-    server.send_literal(host, "y");
+    server.send_literal(host, "X");
     wait_for(
         DEFAULT_TIMEOUT,
         || worktree_list(&repo),

@@ -37,7 +37,7 @@ pub struct PendingKill {
 }
 
 /// A worktree removal awaiting confirmation. `force` is true when git already
-/// refused a plain remove (armed by `App::arm_force_remove`), and `reason` then
+/// refused a plain remove (see `App::mark_refused`), and `reason` then
 /// holds git's message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingRemove {
@@ -156,6 +156,9 @@ pub struct App {
     /// since the last refresh. Their rows render struck through, and `x`
     /// ignores them.
     removing: std::collections::HashSet<PathBuf>,
+    /// Worktrees git refused to remove because of modified or untracked
+    /// files, with git's reason. `x` on one of them opens the force prompt.
+    refused: std::collections::HashMap<PathBuf, String>,
     pending_remove: Option<PendingRemove>,
 }
 
@@ -219,6 +222,7 @@ impl App {
             closing: std::collections::HashSet::new(),
             worktrees: std::collections::HashMap::new(),
             removing: std::collections::HashSet::new(),
+            refused: std::collections::HashMap::new(),
             pending_remove: None,
         }
     }
@@ -399,13 +403,14 @@ impl App {
     }
 
     /// Replaces the sessionless worktrees (project -> worktrees) and clamps
-    /// the drill selection. Removal marks are kept only for worktrees that
-    /// are still listed.
+    /// the drill selection. Removal marks and refusals are kept only for
+    /// worktrees that are still listed.
     pub fn set_worktrees(&mut self, info: std::collections::HashMap<String, Vec<LinkedWorktree>>) {
         self.worktrees = info;
         let worktrees = &self.worktrees;
-        self.removing
-            .retain(|path| worktrees.values().flatten().any(|w| &w.path == path));
+        let listed = |path: &PathBuf| worktrees.values().flatten().any(|w| &w.path == path);
+        self.removing.retain(|path| listed(path));
+        self.refused.retain(|path, _| listed(path));
         self.clamp_drill_selection();
     }
 
@@ -431,10 +436,18 @@ impl App {
         }
     }
 
-    /// Arms the second confirmation after git refused a plain remove: records
-    /// a forced pending remove with git's `reason` and switches to
+    /// Records that git refused a plain remove of `path` because the
+    /// worktree has modified or untracked files. No prompt opens here: the
+    /// refusal can arrive while the user is pressing other keys. The next `x`
+    /// on that row opens the force prompt with git's `reason`.
+    pub fn mark_refused(&mut self, path: PathBuf, reason: String) {
+        self.refused.insert(path, reason);
+    }
+
+    /// Arms the force confirmation for a worktree git already refused:
+    /// records a forced pending remove with git's `reason` and switches to
     /// `Mode::ConfirmRemove`.
-    pub fn arm_force_remove(&mut self, worktree: LinkedWorktree, reason: String) {
+    fn arm_force_remove(&mut self, worktree: LinkedWorktree, reason: String) {
         self.pending_remove = Some(PendingRemove {
             worktree,
             force: true,
@@ -819,16 +832,24 @@ impl App {
         }
     }
 
-    /// `x` on a worktree row arms the y/N removal prompt. A worktree that is
-    /// already being removed does nothing.
+    /// `x` on a worktree row arms the y/N removal prompt, or the force prompt
+    /// when git already refused a plain remove (see `mark_refused`). A
+    /// worktree that is being removed, or was removed since the last refresh,
+    /// does nothing.
     fn request_remove(&mut self, worktree: LinkedWorktree) -> Effect {
-        if !self.is_removing(&worktree.path) {
-            self.pending_remove = Some(PendingRemove {
-                worktree,
-                force: false,
-                reason: String::new(),
-            });
-            self.mode = Mode::ConfirmRemove;
+        if self.is_removing(&worktree.path) {
+            return Effect::None;
+        }
+        match self.refused.get(&worktree.path).cloned() {
+            Some(reason) => self.arm_force_remove(worktree, reason),
+            None => {
+                self.pending_remove = Some(PendingRemove {
+                    worktree,
+                    force: false,
+                    reason: String::new(),
+                });
+                self.mode = Mode::ConfirmRemove;
+            }
         }
         Effect::None
     }
@@ -886,9 +907,15 @@ impl App {
         }
     }
 
-    /// `y`/`Y` confirms the pending removal; any other key cancels. Either way
-    /// the pending removal is cleared and mode returns to `Normal`.
+    /// For a plain removal, `y`/`Y` confirms and any other key cancels. For a
+    /// forced removal (the popup shown after git refused a dirty worktree),
+    /// `x`/`X` confirms, `c`/`C`/esc cancels, and every other key is ignored
+    /// so a stray `y` cannot force a delete. Confirming or cancelling clears
+    /// the pending removal and returns to `Normal`.
     fn handle_confirm_remove_key(&mut self, key: Key) -> Effect {
+        if self.pending_remove.as_ref().is_some_and(|p| p.force) {
+            return self.handle_force_remove_key(key);
+        }
         let pending = self.pending_remove.take();
         self.mode = Mode::Normal;
         match (key, pending) {
@@ -896,6 +923,27 @@ impl App {
                 worktree: p.worktree,
                 force: p.force,
             },
+            _ => Effect::None,
+        }
+    }
+
+    fn handle_force_remove_key(&mut self, key: Key) -> Effect {
+        match key {
+            Key::Char('x') | Key::Char('X') => {
+                self.mode = Mode::Normal;
+                match self.pending_remove.take() {
+                    Some(p) => Effect::RemoveWorktree {
+                        worktree: p.worktree,
+                        force: true,
+                    },
+                    None => Effect::None,
+                }
+            }
+            Key::Char('c') | Key::Char('C') | Key::Esc => {
+                self.mode = Mode::Normal;
+                self.pending_remove = None;
+                Effect::None
+            }
             _ => Effect::None,
         }
     }
@@ -2012,21 +2060,84 @@ mod tests {
     }
 
     #[test]
-    fn arm_force_remove_then_y_removes_with_force() {
+    fn refused_worktree_shows_no_prompt_until_x_then_arms_force() {
         let mut app = worktree_app();
-        app.arm_force_remove(wt("/wt/a", false), "dirty".to_string());
+        select_drill(&mut app, 2);
+        app.mark_refused(std::path::PathBuf::from("/wt/a"), "dirty".to_string());
+        // A refusal never opens a prompt by itself, so the user's next key
+        // keeps its normal meaning.
+        assert_eq!(app.mode(), Mode::Normal);
+        assert!(app.pending_remove().is_none());
+
+        assert_eq!(app.handle_key(Key::Char('x')), Effect::None);
         assert_eq!(app.mode(), Mode::ConfirmRemove);
         let pending = app.pending_remove().unwrap();
         assert!(pending.force);
         assert_eq!(pending.reason, "dirty");
+        // The force popup takes only X (delete) and C/esc (cancel); stray
+        // keys, including y and n, leave it open.
+        for key in [Key::Char('y'), Key::Char('n'), Key::Char('j'), Key::Enter] {
+            assert_eq!(app.handle_key(key), Effect::None);
+            assert_eq!(app.mode(), Mode::ConfirmRemove);
+        }
         assert_eq!(
-            app.handle_key(Key::Char('Y')),
+            app.handle_key(Key::Char('X')),
             Effect::RemoveWorktree {
                 worktree: wt("/wt/a", false),
                 force: true
             }
         );
         assert_eq!(app.mode(), Mode::Normal);
+    }
+
+    #[test]
+    fn force_popup_accepts_lowercase_x_and_cancels_on_c_or_esc() {
+        for (key, expect_remove) in [
+            (Key::Char('x'), true),
+            (Key::Char('c'), false),
+            (Key::Char('C'), false),
+            (Key::Esc, false),
+        ] {
+            let mut app = worktree_app();
+            select_drill(&mut app, 2);
+            app.mark_refused(std::path::PathBuf::from("/wt/a"), "dirty".to_string());
+            app.handle_key(Key::Char('x'));
+            let effect = app.handle_key(key);
+            assert_eq!(
+                matches!(effect, Effect::RemoveWorktree { force: true, .. }),
+                expect_remove,
+                "{key:?}"
+            );
+            assert_eq!(app.mode(), Mode::Normal, "{key:?}");
+            assert!(app.pending_remove().is_none());
+        }
+    }
+
+    #[test]
+    fn declining_the_force_prompt_keeps_the_refusal_for_the_next_x() {
+        let mut app = worktree_app();
+        select_drill(&mut app, 2);
+        app.mark_refused(std::path::PathBuf::from("/wt/a"), "dirty".to_string());
+        app.handle_key(Key::Char('x'));
+        assert_eq!(app.handle_key(Key::Char('c')), Effect::None);
+        assert_eq!(app.mode(), Mode::Normal);
+        app.handle_key(Key::Char('x'));
+        assert!(app.pending_remove().unwrap().force);
+    }
+
+    #[test]
+    fn set_worktrees_drops_refusals_for_worktrees_no_longer_listed() {
+        let mut app = worktree_app();
+        app.mark_refused(std::path::PathBuf::from("/wt/a"), "dirty".to_string());
+        let mut info = std::collections::HashMap::new();
+        info.insert("p".to_string(), vec![wt("/wt/gone", true)]);
+        app.set_worktrees(info);
+        info = std::collections::HashMap::new();
+        info.insert("p".to_string(), vec![wt("/wt/a", false)]);
+        app.set_worktrees(info);
+        select_drill(&mut app, 2);
+        app.handle_key(Key::Char('x'));
+        assert!(!app.pending_remove().unwrap().force);
     }
 
     #[test]
