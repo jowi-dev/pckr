@@ -51,7 +51,7 @@ NORMAL mode (flat view):
 |---|---|
 | `j` / `k` / arrows | Move selection |
 | `enter` | Switch to selected session, exit |
-| `x` | Kill selected session (+ worktree cleanup) in the background — asks for confirmation unless `tm` classifies it safe to reap. See [Kill confirmation](#kill-confirmation) |
+| `x` | Kill selected session (+ worktree cleanup) in the background — kills at once when `tm` classifies it safe to reap, otherwise a second `x` asks for confirmation. See [Kill confirmation](#kill-confirmation) |
 | `o` | Open the selected session's pull request in the browser (`gh pr view --web`); stays in the picker |
 | `r` | Refresh the list |
 | `g` | Jump to root session of the current session, exit |
@@ -290,7 +290,14 @@ session before killing it:
 Without `tm` on `PATH`, every kill falls into `unknown` and prompts — that's
 the safe default.
 
-The kill itself runs in the background. Once a kill is approved, pckr draws
+`tm` can take several seconds, because it asks GitHub about the session's
+pull request. pckr runs the check in the background, so `x` strikes the row
+through at once and you can keep moving. A `safe` session is then killed
+with no prompt. For any other tier, pckr unstrikes the row and the prompt
+line says why; press `x` on that row again to open the confirmation. If you
+close the picker before the check finishes, nothing is killed.
+
+The kill itself runs in the background. Once a kill is approved, pckr keeps
 the row struck through and in gray and starts a detached `pckr kill
 <session>`. That process kills the tmux session and removes its worktree,
 and it keeps running if the popup closes. pckr does not reload the list

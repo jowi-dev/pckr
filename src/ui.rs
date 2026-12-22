@@ -192,8 +192,10 @@ fn event_loop(
     let mut status_rx = Some(status_rx);
     let mut hook_rx = hook_rx;
     let mut removals = Removals::new();
+    let mut classifications = Classifications::new();
     loop {
         removals.drain(app);
+        classifications.drain(app);
         if let Some(rx) = &status_rx {
             loop {
                 match rx.try_recv() {
@@ -218,7 +220,11 @@ fn event_loop(
         }
         terminal.draw(|f| draw(f, app))?;
 
-        let interval = if status_rx.is_some() || hook_rx.is_some() || removals.in_flight > 0 {
+        let interval = if status_rx.is_some()
+            || hook_rx.is_some()
+            || removals.in_flight > 0
+            || classifications.in_flight > 0
+        {
             STATUS_POLL_INTERVAL
         } else {
             AGE_REDRAW_INTERVAL
@@ -251,12 +257,7 @@ fn event_loop(
                 if tmux.current_session_name().as_deref() == Some(name.as_str()) {
                     continue;
                 }
-                let classification = kill_safety::classify(&name);
-                if classification.tier == KillTier::Safe {
-                    start_background_kill(app, name);
-                } else {
-                    app.arm_confirm_kill(name, classification.tier, classification.reason);
-                }
+                classifications.start(app, name);
             }
             Effect::OpenPr(name) => match tmux.session_path(&name) {
                 None => app.set_status_message(format!("pr: no path for session '{name}'")),
@@ -386,6 +387,64 @@ fn finish_removal(
         Err(RemoveError::Dirty(msg)) | Err(RemoveError::Other(msg)) => {
             app.finish_remove(&worktree.path, false);
             app.set_status_message(format!("delete: {msg}"));
+        }
+    }
+}
+
+/// Kill-safety checks started by `x` on a session row.
+///
+/// `tm runs kill-safety` can take seconds, because `tm` asks GitHub about the
+/// session's pull request. `start` marks the row closing at once, so it is
+/// struck through, and runs the check on a thread. `drain` applies each
+/// result with `App::finish_classify`: a safe session is killed in a
+/// detached process, and any other tier unstrikes the row and says on the
+/// prompt line to press `x` again, which opens the kill prompt. If the popup
+/// closes before a check finishes, nothing is killed.
+struct Classifications {
+    tx: mpsc::Sender<(String, kill_safety::Classification)>,
+    rx: Receiver<(String, kill_safety::Classification)>,
+    in_flight: usize,
+}
+
+impl Classifications {
+    fn new() -> Self {
+        let (tx, rx) = mpsc::channel();
+        Classifications {
+            tx,
+            rx,
+            in_flight: 0,
+        }
+    }
+
+    /// Marks `name` closing and classifies it on a thread.
+    fn start(&mut self, app: &mut App, name: String) {
+        app.mark_closing(name.clone());
+        self.in_flight += 1;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let classification = kill_safety::classify(&name);
+            let _ = tx.send((name, classification));
+        });
+    }
+
+    /// Applies every finished classification; see the type docs.
+    fn drain(&mut self, app: &mut App) {
+        while let Ok((name, c)) = self.rx.try_recv() {
+            self.in_flight = self.in_flight.saturating_sub(1);
+            let label = tier_label(c.tier);
+            let note = if c.reason.is_empty() {
+                label.to_string()
+            } else {
+                format!("{label}: {}", c.reason)
+            };
+            if app.finish_classify(&name, c.tier, c.reason) {
+                if let Err(msg) = actions::spawn_kill(&name) {
+                    app.unmark_closing(&name);
+                    app.set_status_message(msg);
+                }
+            } else {
+                app.set_status_message(format!("kill '{name}': {note}; press x again to confirm"));
+            }
         }
     }
 }
@@ -556,13 +615,7 @@ fn confirm_kill_prompt(app: &App) -> String {
     let Some(pending) = app.pending_kill() else {
         return String::new();
     };
-    let label = match pending.tier {
-        KillTier::LiveRun => "live run",
-        KillTier::RootSession => "root session",
-        // Safe never arms a confirmation; grouped with Unknown only so the
-        // match stays exhaustive.
-        KillTier::Unknown | KillTier::Safe => "unclassified",
-    };
+    let label = tier_label(pending.tier);
     if pending.reason.is_empty() {
         format!("Kill '{}' + worktree? [{}]", pending.name, label)
     } else {
@@ -570,6 +623,16 @@ fn confirm_kill_prompt(app: &App) -> String {
             "Kill '{}' + worktree? [{}] {}",
             pending.name, label, pending.reason
         )
+    }
+}
+
+/// Display label for a kill-safety tier. `Safe` never needs a confirmation;
+/// it is grouped with `Unknown` only so the match stays exhaustive.
+fn tier_label(tier: KillTier) -> &'static str {
+    match tier {
+        KillTier::LiveRun => "live run",
+        KillTier::RootSession => "root session",
+        KillTier::Unknown | KillTier::Safe => "unclassified",
     }
 }
 

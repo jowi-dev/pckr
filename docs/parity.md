@@ -130,8 +130,12 @@ its refs.
 
 1. Refuse to kill the current session (silent no-op).
 2. TUI only: classify the session via `tm runs kill-safety` (see below).
-   `safe` proceeds straight to step 3; any other tier arms ConfirmKill
-   instead of killing (see TUI behavior). The CLI `pckr kill <session>`
+   The TUI runs the check on a background thread and draws the row struck
+   through while it runs. `safe` proceeds straight to step 3. Any other tier
+   unstrikes the row and puts `kill '<name>': <label>[: <reason>]; press x
+   again to confirm` on the prompt line; the next `x` on that row arms
+   ConfirmKill without asking `tm` again (see TUI behavior). If the popup
+   closes before the check finishes, nothing is killed. The CLI `pckr kill <session>`
    subcommand skips classification entirely and always proceeds straight to
    step 3.
    TUI only: once the kill is approved, the TUI marks the row as closing
@@ -164,8 +168,9 @@ reason, display-only, never branched on. Non-zero exit, an unrecognized line
 1 token, or `tm` not being installed all collapse to `unknown`. This is a
 deliberate divergence from the bash picker, which killed unconditionally with
 no classification step. Classification runs once per `x` keypress (skipped
-entirely for the current session, see Kill flow above) and may block briefly,
-since `tm` can consult `gh`.
+entirely for the current session, see Kill flow above). `tm` can consult `gh`
+and take several seconds, so the TUI runs it on a background thread and stays
+responsive. This is a deliberate divergence from the bash picker.
 
 ### PR open (gh dependency contract)
 
@@ -203,8 +208,9 @@ git check before drawing.
   Keys: `j`/`k` (and arrows) move selection; `enter` switch to selected
   session and exit; `x` on the current session is a silent no-op (short-
   circuits before classification); `x` on any other row classifies it (kill
-  flow above) — `safe` starts the background kill silently, any other tier
-  enters ConfirmKill instead of killing. A row whose kill has started is
+  flow above) in the background — `safe` starts the background kill
+  silently; any other tier unstrikes the row, and the next `x` on it enters
+  ConfirmKill. A row whose kill has started is
   drawn struck through and in gray and stays listed until the next refresh;
   `x` on it does nothing. `r` refreshes the list; `o` runs `gh pr view --web` in the
   selected session's path, best-effort — the picker stays open; if `gh` is
@@ -219,7 +225,7 @@ git check before drawing.
   display row text); backspace deletes; `enter` accepts the selected match;
   `esc` returns to NORMAL keeping the filter applied. Single-key commands
   (x, o, q, digits, g, i, j, k) MUST NOT trigger while in INSERT.
-- ConfirmKill mode (armed when `x` classifies the selected session as
+- ConfirmKill mode (armed by `x` on a row whose classification came back
   `live-run`, `root-session`, or `unknown`): help line exactly
   `y=kill  any other key=cancel`; prompt line
   `Kill '<name>' + worktree? [<label>] <reason>`, where `<label>` is

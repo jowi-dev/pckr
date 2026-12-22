@@ -1022,6 +1022,58 @@ fn kill_removes_session_worktree_directory_and_worktree_registration_when_tier_i
 }
 
 #[test]
+fn slow_kill_safety_check_does_not_freeze_the_picker() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let server = TestServer::new("killslowtm");
+
+    // A `tm` that takes 3s, the way the real one does while it asks GitHub
+    // about the session's pull request.
+    let stub_dir = stub_tm_dir("kill-slow-stub", "sleep 3\necho safe\necho merged\nexit 0");
+
+    let dir_target = fresh_dir("killslowtm-target");
+    let dir_host = fresh_dir("killslowtm-host");
+    server.new_session("slow-target", &dir_target, &["sh"]);
+    let argv = pckr_argv_with_stub(&server.socket, &stub_dir);
+    let argv_ref: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
+    server.new_session("pckr-host", &dir_host, &argv_ref);
+
+    enter_flat_view(&server, "pckr-host");
+    wait_for(
+        DEFAULT_TIMEOUT,
+        || server.capture_pane("pckr-host"),
+        |t| t.contains("slow-target"),
+    );
+
+    server.send_literal("pckr-host", "j");
+    server.send_literal("pckr-host", "x");
+    // The picker still answers keys while the check runs: i enters INSERT
+    // mode well before tm returns.
+    server.send_literal("pckr-host", "i");
+    wait_for(
+        Duration::from_millis(1500),
+        || server.capture_pane("pckr-host"),
+        |t| t.contains("[I] filter >"),
+    );
+    assert!(
+        server.session_names().contains(&"slow-target".to_string()),
+        "nothing is killed before the check says safe"
+    );
+    server.send_key("pckr-host", "Escape");
+
+    // Once tm says safe, the session is killed with no prompt.
+    wait_for(
+        DEFAULT_TIMEOUT,
+        || server.session_names().join(","),
+        |names| !names.split(',').any(|n| n == "slow-target"),
+    );
+    assert!(!server
+        .capture_pane("pckr-host")
+        .contains("any other key=cancel"));
+
+    server.send_key("pckr-host", "q");
+}
+
+#[test]
 fn kill_runs_in_background_so_several_sessions_close_without_waiting() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let server = TestServer::new("killbg");
@@ -1140,6 +1192,18 @@ fn kill_prompts_and_respects_decline_then_confirm_when_tier_is_live_run() {
     server.send_literal("pckr-host", "j");
     server.send_literal("pckr-host", "x");
 
+    // The check runs in the background. A tier that is not safe unstrikes
+    // the row and asks for a second x instead of opening a prompt by itself.
+    wait_for(
+        DEFAULT_TIMEOUT,
+        || server.capture_pane("pckr-host"),
+        |t| t.contains("press x again to confirm") && t.contains("live run"),
+    );
+    assert!(!server
+        .capture_pane("pckr-host")
+        .contains("any other key=cancel"));
+    server.send_literal("pckr-host", "x");
+
     let text = wait_for(
         DEFAULT_TIMEOUT,
         || server.capture_pane("pckr-host"),
@@ -1246,6 +1310,18 @@ fn kill_prompts_with_root_session_label_and_escape_cancels() {
     server.send_literal("pckr-host", "j");
     server.send_literal("pckr-host", "x");
 
+    // The check runs in the background. A tier that is not safe unstrikes
+    // the row and asks for a second x instead of opening a prompt by itself.
+    wait_for(
+        DEFAULT_TIMEOUT,
+        || server.capture_pane("pckr-host"),
+        |t| t.contains("press x again to confirm") && t.contains("root session"),
+    );
+    assert!(!server
+        .capture_pane("pckr-host")
+        .contains("any other key=cancel"));
+    server.send_literal("pckr-host", "x");
+
     let text = wait_for(
         DEFAULT_TIMEOUT,
         || server.capture_pane("pckr-host"),
@@ -1303,6 +1379,18 @@ fn kill_defaults_to_unclassified_label_when_tm_fails() {
     );
 
     server.send_literal("pckr-host", "j");
+    server.send_literal("pckr-host", "x");
+
+    // The check runs in the background. A tier that is not safe unstrikes
+    // the row and asks for a second x instead of opening a prompt by itself.
+    wait_for(
+        DEFAULT_TIMEOUT,
+        || server.capture_pane("pckr-host"),
+        |t| t.contains("press x again to confirm") && t.contains("unclassified"),
+    );
+    assert!(!server
+        .capture_pane("pckr-host")
+        .contains("any other key=cancel"));
     server.send_literal("pckr-host", "x");
 
     let text = wait_for(

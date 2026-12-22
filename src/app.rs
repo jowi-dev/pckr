@@ -102,7 +102,9 @@ pub enum Effect {
     /// Kill this session: the caller marks the row as closing (see
     /// `App::mark_closing`) and runs the kill in the background.
     Kill(String),
-    /// Classify this session's kill-safety tier before killing it.
+    /// Kill this session if it is safe: the caller marks the row as
+    /// closing, runs the kill-safety check in the background, and reports
+    /// the result through `App::finish_classify`.
     RequestKill(String),
     /// Open the pull request for this session's branch in the browser; the picker stays open.
     OpenPr(String),
@@ -149,6 +151,9 @@ pub struct App {
     /// Sessions whose kill is running in the background. Their rows render
     /// struck through and grayed out, and `x` ignores them.
     closing: std::collections::HashSet<String>,
+    /// Sessions `tm runs kill-safety` did not classify as safe, with the tier
+    /// and reason it gave. The next `x` on one opens the kill prompt.
+    kill_refused: std::collections::HashMap<String, (KillTier, String)>,
     /// Sessionless linked worktrees by project, shown after the session rows
     /// in the drilled list.
     worktrees: std::collections::HashMap<String, Vec<LinkedWorktree>>,
@@ -220,6 +225,7 @@ impl App {
             tile_search: String::new(),
             tile_search_origin: None,
             closing: std::collections::HashSet::new(),
+            kill_refused: std::collections::HashMap::new(),
             worktrees: std::collections::HashMap::new(),
             removing: std::collections::HashSet::new(),
             refused: std::collections::HashMap::new(),
@@ -456,12 +462,37 @@ impl App {
         self.mode = Mode::ConfirmRemove;
     }
 
-    /// Marks a session as closing after its background kill has started.
+    /// Marks a session as closing: its row is drawn struck through and `x`
+    /// on it does nothing. The TUI marks a row when the user presses `x`,
+    /// before the kill-safety check finishes, and when a confirmed kill
+    /// starts.
     pub fn mark_closing(&mut self, name: String) {
         self.closing.insert(name);
     }
 
-    /// True when the session's background kill has started; see `mark_closing`.
+    /// Clears a closing mark, so the row is drawn normally and `x` works on
+    /// it again. Used when the background kill could not start.
+    pub fn unmark_closing(&mut self, name: &str) {
+        self.closing.remove(name);
+    }
+
+    /// Applies the kill-safety classification of a session whose row was
+    /// marked closing when the user pressed `x`. Returns true for `Safe`: the
+    /// row stays closing and the caller starts the kill. For any other tier
+    /// the row is unmarked and the tier and reason are remembered, and false
+    /// is returned. No prompt opens here, because the result arrives in the
+    /// background while the user may be pressing other keys. The next `x` on
+    /// that row opens the kill prompt.
+    pub fn finish_classify(&mut self, name: &str, tier: KillTier, reason: String) -> bool {
+        if tier == KillTier::Safe {
+            return true;
+        }
+        self.closing.remove(name);
+        self.kill_refused.insert(name.to_string(), (tier, reason));
+        false
+    }
+
+    /// True when the session's row is marked closing; see `mark_closing`.
     pub fn is_closing(&self, name: &str) -> bool {
         self.closing.contains(name)
     }
@@ -497,6 +528,8 @@ impl App {
         let rows = &self.rows;
         self.closing
             .retain(|name| rows.iter().any(|r| &r.name == name));
+        self.kill_refused
+            .retain(|name, _| rows.iter().any(|r| &r.name == name));
         self.clamp_selection();
         self.clamp_tile_selection();
         self.clamp_drill_selection();
@@ -852,12 +885,21 @@ impl App {
         }
     }
 
-    /// `x` on a selected row asks the caller to classify and kill it. A row
-    /// that is already closing, or no selection at all, does nothing.
-    fn request_kill(&self, name: Option<String>) -> Effect {
-        match name {
-            Some(name) if !self.is_closing(&name) => Effect::RequestKill(name),
-            _ => Effect::None,
+    /// `x` on a selected row asks the caller to classify and kill it. When
+    /// an earlier classification found the session not safe (see
+    /// `finish_classify`), `x` opens the kill prompt with that tier and
+    /// reason instead. A row that is already closing, or no selection at
+    /// all, does nothing.
+    fn request_kill(&mut self, name: Option<String>) -> Effect {
+        let Some(name) = name.filter(|n| !self.is_closing(n)) else {
+            return Effect::None;
+        };
+        match self.kill_refused.get(&name).cloned() {
+            Some((tier, reason)) => {
+                self.arm_confirm_kill(name, tier, reason);
+                Effect::None
+            }
+            None => Effect::RequestKill(name),
         }
     }
 
@@ -1917,6 +1959,81 @@ mod tests {
         assert!(
             !app.is_closing("alpha"),
             "a mark dropped by a refresh does not come back"
+        );
+    }
+
+    #[test]
+    fn safe_classification_keeps_the_row_closing_and_asks_for_the_kill() {
+        let mut app = flat_app(rows(&["alpha", "beta"]));
+        app.mark_closing("alpha".to_string());
+        assert!(app.finish_classify("alpha", KillTier::Safe, String::new()));
+        assert!(app.is_closing("alpha"));
+        assert_eq!(app.mode(), Mode::Normal);
+    }
+
+    #[test]
+    fn unsafe_classification_unstrikes_the_row_and_the_next_x_opens_the_prompt() {
+        for tier in [KillTier::LiveRun, KillTier::RootSession, KillTier::Unknown] {
+            let mut app = flat_app(rows(&["alpha", "beta"]));
+            app.mark_closing("alpha".to_string());
+            assert!(!app.finish_classify("alpha", tier, "busy".to_string()));
+            assert!(!app.is_closing("alpha"), "{tier:?}");
+            // The result can arrive while the user presses other keys, so no
+            // prompt opens by itself.
+            assert_eq!(app.mode(), Mode::Normal, "{tier:?}");
+            assert!(app.pending_kill().is_none());
+
+            assert_eq!(app.handle_key(Key::Char('x')), Effect::None, "{tier:?}");
+            assert_eq!(app.mode(), Mode::ConfirmKill);
+            let pending = app.pending_kill().unwrap();
+            assert_eq!(pending.name, "alpha");
+            assert_eq!(pending.tier, tier);
+            assert_eq!(pending.reason, "busy");
+            assert_eq!(
+                app.handle_key(Key::Char('y')),
+                Effect::Kill("alpha".to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn cancelling_the_kill_prompt_keeps_the_classification_for_the_next_x() {
+        let mut app = flat_app(rows(&["alpha", "beta"]));
+        app.finish_classify("alpha", KillTier::LiveRun, "busy".to_string());
+        app.handle_key(Key::Char('x'));
+        assert_eq!(app.handle_key(Key::Char('n')), Effect::None);
+        assert_eq!(app.handle_key(Key::Char('x')), Effect::None);
+        assert_eq!(app.mode(), Mode::ConfirmKill);
+        // Other rows still classify in the background.
+        app.handle_key(Key::Esc);
+        app.handle_key(Key::Char('j'));
+        assert_eq!(
+            app.handle_key(Key::Char('x')),
+            Effect::RequestKill("beta".to_string())
+        );
+    }
+
+    #[test]
+    fn set_rows_drops_classifications_for_sessions_no_longer_listed() {
+        let mut app = flat_app(rows(&["alpha", "beta"]));
+        app.finish_classify("alpha", KillTier::LiveRun, "busy".to_string());
+        app.set_rows(rows(&["beta"]));
+        app.set_rows(rows(&["alpha", "beta"]));
+        assert_eq!(
+            app.handle_key(Key::Char('x')),
+            Effect::RequestKill("alpha".to_string())
+        );
+    }
+
+    #[test]
+    fn unmark_closing_lets_x_request_the_kill_again() {
+        let mut app = flat_app(rows(&["alpha"]));
+        app.mark_closing("alpha".to_string());
+        app.unmark_closing("alpha");
+        assert!(!app.is_closing("alpha"));
+        assert_eq!(
+            app.handle_key(Key::Char('x')),
+            Effect::RequestKill("alpha".to_string())
         );
     }
 
