@@ -247,6 +247,8 @@ fn event_loop(
                 return Ok(None);
             }
             Effect::Quit => return Ok(None),
+            // Wired up in a later step.
+            Effect::Restore(_) | Effect::RemoveWorktree { .. } => {}
             Effect::None => {}
         }
     }
@@ -315,7 +317,7 @@ fn draw_at(frame: &mut Frame, app: &App, now: u64) {
 
 fn draw_help_line(frame: &mut Frame, area: Rect, app: &App) {
     let text = match app.mode() {
-        Mode::ConfirmKill => CONFIRM_HELP,
+        Mode::ConfirmKill | Mode::ConfirmRemove => CONFIRM_HELP,
         Mode::Insert => INSERT_HELP,
         Mode::TileSearch => TILE_SEARCH_HELP,
         Mode::Normal => match app.view() {
@@ -330,6 +332,7 @@ fn draw_help_line(frame: &mut Frame, area: Rect, app: &App) {
 fn draw_prompt_line(frame: &mut Frame, area: Rect, app: &App) {
     let text = match app.mode() {
         Mode::ConfirmKill => confirm_kill_prompt(app),
+        Mode::ConfirmRemove => String::new(),
         Mode::Insert => format!("[I] filter > {}", app.filter()),
         Mode::TileSearch => format!("[/] search > {}", app.tile_search()),
         Mode::Normal => {

@@ -5,9 +5,15 @@
 //! `SessionRow`s from `model::build_pending_rows` (BRANCH and STATUS start as
 //! `model::PENDING` and are filled in later by `App::apply_status`) and reports intent via
 //! `Effect`, so it's unit-testable without a real tmux server or terminal.
+//!
+//! The drilled list shows a project's session rows first, then its sessionless
+//! linked worktrees (see `DrillItem`). The UI layer supplies those worktrees
+//! through `App::set_worktrees` and runs the `Restore` and `RemoveWorktree` effects.
 
 use crate::kill_safety::KillTier;
 use crate::model::{self, ProjectDisk, SessionRow, StatusResult, TileFields};
+use crate::worktree::LinkedWorktree;
+use std::path::{Path, PathBuf};
 
 /// Editing mode. Mirrors the two-mode contract from parity.md.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,6 +24,8 @@ pub enum Mode {
     ConfirmKill,
     /// Typing a project-name search in the tile grid; see `App::tile_search`.
     TileSearch,
+    /// Worktree removal confirmation is armed; see `App::pending_remove`.
+    ConfirmRemove,
 }
 
 /// A kill request awaiting confirmation (armed by `App::arm_confirm_kill`).
@@ -26,6 +34,23 @@ pub struct PendingKill {
     pub name: String,
     pub tier: KillTier,
     pub reason: String,
+}
+
+/// A worktree removal awaiting confirmation. `force` is true when git already
+/// refused a plain remove (armed by `App::arm_force_remove`), and `reason` then
+/// holds git's message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingRemove {
+    pub worktree: LinkedWorktree,
+    pub force: bool,
+    pub reason: String,
+}
+
+/// One row of the drilled list: a session, or a sessionless linked worktree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrillItem<'a> {
+    Session(&'a SessionRow),
+    Worktree(&'a LinkedWorktree),
 }
 
 /// Which list layout the TUI is showing. `App::new` starts in `Tiles`
@@ -85,6 +110,15 @@ pub enum Effect {
     JumpRoot,
     /// Rebuild the session list from tmux.
     Refresh,
+    /// Create a tmux session in this worktree directory and switch to it.
+    Restore(PathBuf),
+    /// Remove this worktree with `git worktree remove` (`--force` when `force`
+    /// is set); the caller runs it in the background and reports back through
+    /// `App::finish_remove`.
+    RemoveWorktree {
+        worktree: LinkedWorktree,
+        force: bool,
+    },
     /// Quit without switching.
     Quit,
     /// No externally visible effect; redraw only.
@@ -115,6 +149,12 @@ pub struct App {
     /// Sessions whose kill is running in the background. Their rows render
     /// struck through and grayed out, and `x` ignores them.
     closing: std::collections::HashSet<String>,
+    /// Sessionless linked worktrees by project, shown after the session rows
+    /// in the drilled list.
+    worktrees: std::collections::HashMap<String, Vec<LinkedWorktree>>,
+    /// Worktrees whose removal is running in the background. `x` ignores them.
+    removing: std::collections::HashSet<PathBuf>,
+    pending_remove: Option<PendingRemove>,
 }
 
 /// Case-insensitive, non-contiguous subsequence match: every char of
@@ -175,6 +215,9 @@ impl App {
             tile_search: String::new(),
             tile_search_origin: None,
             closing: std::collections::HashSet::new(),
+            worktrees: std::collections::HashMap::new(),
+            removing: std::collections::HashSet::new(),
+            pending_remove: None,
         }
     }
 
@@ -215,6 +258,10 @@ impl App {
 
     pub fn pending_kill(&self) -> Option<&PendingKill> {
         self.pending_kill.as_ref()
+    }
+
+    pub fn pending_remove(&self) -> Option<&PendingRemove> {
+        self.pending_remove.as_ref()
     }
 
     pub fn view(&self) -> View {
@@ -328,6 +375,69 @@ impl App {
         }
     }
 
+    /// Sessionless worktrees of the drilled project, in the order given to
+    /// `set_worktrees`; empty when there are none.
+    pub fn drilled_worktrees(&self) -> &[LinkedWorktree] {
+        match self.tiles().get(self.tile_selected) {
+            Some(tile) => self
+                .worktrees
+                .get(&tile.project)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+            None => &[],
+        }
+    }
+
+    /// The drilled list: the project's session rows, then its sessionless
+    /// worktrees. `drill_selected` indexes this list.
+    pub fn drilled_items(&self) -> Vec<DrillItem<'_>> {
+        let sessions = self.drilled_rows().into_iter().map(DrillItem::Session);
+        let worktrees = self.drilled_worktrees().iter().map(DrillItem::Worktree);
+        sessions.chain(worktrees).collect()
+    }
+
+    /// Replaces the sessionless worktrees (project -> worktrees) and clamps
+    /// the drill selection.
+    pub fn set_worktrees(&mut self, info: std::collections::HashMap<String, Vec<LinkedWorktree>>) {
+        self.worktrees = info;
+        self.clamp_drill_selection();
+    }
+
+    /// Marks a worktree as being removed after its background removal started.
+    pub fn mark_removing(&mut self, path: PathBuf) {
+        self.removing.insert(path);
+    }
+
+    /// True when the worktree's background removal has started; see `mark_removing`.
+    pub fn is_removing(&self, path: &Path) -> bool {
+        self.removing.contains(path)
+    }
+
+    /// Ends a background removal. The mark is always cleared. When `removed`
+    /// is true the worktree also leaves every project's list, and the drill
+    /// selection is clamped.
+    pub fn finish_remove(&mut self, path: &Path, removed: bool) {
+        self.removing.remove(path);
+        if removed {
+            for list in self.worktrees.values_mut() {
+                list.retain(|w| w.path != path);
+            }
+            self.clamp_drill_selection();
+        }
+    }
+
+    /// Arms the second confirmation after git refused a plain remove: records
+    /// a forced pending remove with git's `reason` and switches to
+    /// `Mode::ConfirmRemove`.
+    pub fn arm_force_remove(&mut self, worktree: LinkedWorktree, reason: String) {
+        self.pending_remove = Some(PendingRemove {
+            worktree,
+            force: true,
+            reason,
+        });
+        self.mode = Mode::ConfirmRemove;
+    }
+
     /// Marks a session as closing after its background kill has started.
     pub fn mark_closing(&mut self, name: String) {
         self.closing.insert(name);
@@ -410,7 +520,7 @@ impl App {
     }
 
     fn clamp_drill_selection(&mut self) {
-        let len = self.drilled_rows().len();
+        let len = self.drilled_items().len();
         if len == 0 {
             self.drill_selected = 0;
         } else if self.drill_selected >= len {
@@ -431,7 +541,7 @@ impl App {
     }
 
     fn move_drill_selection(&mut self, delta: isize) {
-        let len = self.drilled_rows().len();
+        let len = self.drilled_items().len();
         if len == 0 {
             self.drill_selected = 0;
             return;
@@ -442,9 +552,17 @@ impl App {
     }
 
     fn drilled_selected_name(&self) -> Option<String> {
-        self.drilled_rows()
-            .get(self.drill_selected)
-            .map(|r| r.name.clone())
+        match self.drilled_items().get(self.drill_selected) {
+            Some(DrillItem::Session(r)) => Some(r.name.clone()),
+            _ => None,
+        }
+    }
+
+    fn drilled_selected_worktree(&self) -> Option<LinkedWorktree> {
+        match self.drilled_items().get(self.drill_selected) {
+            Some(DrillItem::Worktree(w)) => Some((*w).clone()),
+            _ => None,
+        }
     }
 
     fn move_selection(&mut self, delta: isize) {
@@ -491,6 +609,7 @@ impl App {
             Mode::Insert => self.handle_insert_key(key),
             Mode::ConfirmKill => self.handle_confirm_kill_key(key),
             Mode::TileSearch => self.handle_tile_search_key(key),
+            Mode::ConfirmRemove => self.handle_confirm_remove_key(key),
         }
     }
 
@@ -659,11 +778,15 @@ impl App {
                 self.move_drill_selection(-1);
                 Effect::None
             }
-            Key::Enter => match self.drilled_selected_name() {
-                Some(name) => Effect::Switch(name),
+            Key::Enter => match self.drilled_items().get(self.drill_selected) {
+                Some(DrillItem::Session(r)) => Effect::Switch(r.name.clone()),
+                Some(DrillItem::Worktree(w)) => Effect::Restore(w.path.clone()),
                 None => Effect::None,
             },
-            Key::Char('x') => self.request_kill(self.drilled_selected_name()),
+            Key::Char('x') => match self.drilled_selected_worktree() {
+                Some(w) => self.request_remove(w),
+                None => self.request_kill(self.drilled_selected_name()),
+            },
             Key::Char('o') => match self.drilled_selected_name() {
                 Some(name) => Effect::OpenPr(name),
                 None => Effect::None,
@@ -681,6 +804,20 @@ impl App {
             Key::Char('r') => Effect::Refresh,
             _ => Effect::None,
         }
+    }
+
+    /// `x` on a worktree row arms the y/N removal prompt. A worktree that is
+    /// already being removed does nothing.
+    fn request_remove(&mut self, worktree: LinkedWorktree) -> Effect {
+        if !self.is_removing(&worktree.path) {
+            self.pending_remove = Some(PendingRemove {
+                worktree,
+                force: false,
+                reason: String::new(),
+            });
+            self.mode = Mode::ConfirmRemove;
+        }
+        Effect::None
     }
 
     /// `x` on a selected row asks the caller to classify and kill it. A row
@@ -731,6 +868,20 @@ impl App {
             Key::Char('y') | Key::Char('Y') => match pending {
                 Some(p) => Effect::Kill(p.name),
                 None => Effect::None,
+            },
+            _ => Effect::None,
+        }
+    }
+
+    /// `y`/`Y` confirms the pending removal; any other key cancels. Either way
+    /// the pending removal is cleared and mode returns to `Normal`.
+    fn handle_confirm_remove_key(&mut self, key: Key) -> Effect {
+        let pending = self.pending_remove.take();
+        self.mode = Mode::Normal;
+        match (key, pending) {
+            (Key::Char('y') | Key::Char('Y'), Some(p)) => Effect::RemoveWorktree {
+                worktree: p.worktree,
+                force: p.force,
             },
             _ => Effect::None,
         }
@@ -1722,5 +1873,194 @@ mod tests {
             !app.is_closing("alpha"),
             "a mark dropped by a refresh does not come back"
         );
+    }
+
+    // --- sessionless worktrees in the drilled list ---
+
+    fn wt(path: &str, missing: bool) -> LinkedWorktree {
+        LinkedWorktree {
+            path: std::path::PathBuf::from(path),
+            repo: std::path::PathBuf::from("/repo/p"),
+            missing,
+        }
+    }
+
+    /// Drilled into project "p" (sessions p1, p2) with worktrees /wt/a and
+    /// /wt/gone (missing) for "p" and /wt/other for "q".
+    fn worktree_app() -> App {
+        let mut app = App::new(vec![
+            row_with("p1", "p", "merged", "-"),
+            row_with("p2", "p", "merged", "-"),
+            row_with("q1", "q", "merged", "-"),
+        ]);
+        let mut info = std::collections::HashMap::new();
+        info.insert(
+            "p".to_string(),
+            vec![wt("/wt/a", false), wt("/wt/gone", true)],
+        );
+        info.insert("q".to_string(), vec![wt("/wt/other", false)]);
+        app.set_worktrees(info);
+        app.handle_key(Key::Enter);
+        assert_eq!(app.view(), View::Drilled);
+        app
+    }
+
+    fn select_drill(app: &mut App, index: usize) {
+        for _ in 0..index {
+            app.handle_key(Key::Char('j'));
+        }
+        assert_eq!(app.drill_selected(), index);
+    }
+
+    #[test]
+    fn drilled_items_list_sessions_then_the_projects_worktrees() {
+        let app = worktree_app();
+        let items = app.drilled_items();
+        assert_eq!(items.len(), 4);
+        assert!(matches!(&items[0], DrillItem::Session(r) if r.name == "p1"));
+        assert!(matches!(&items[1], DrillItem::Session(r) if r.name == "p2"));
+        assert!(matches!(&items[2], DrillItem::Worktree(w) if w.path.ends_with("a")));
+        assert!(matches!(&items[3], DrillItem::Worktree(w) if w.missing));
+        assert_eq!(app.drilled_worktrees().len(), 2);
+        assert_eq!(app.drilled_rows().len(), 2);
+    }
+
+    #[test]
+    fn j_moves_onto_worktree_rows_and_clamps_at_the_last_one() {
+        let mut app = worktree_app();
+        for _ in 0..10 {
+            app.handle_key(Key::Char('j'));
+        }
+        assert_eq!(app.drill_selected(), 3);
+    }
+
+    #[test]
+    fn drilled_worktrees_is_empty_without_worktrees() {
+        let mut app = App::new(vec![row_with("p1", "p", "merged", "-")]);
+        app.handle_key(Key::Enter);
+        assert!(app.drilled_worktrees().is_empty());
+        assert_eq!(app.drilled_items().len(), 1);
+    }
+
+    #[test]
+    fn enter_on_worktree_restores_and_on_session_still_switches() {
+        let mut app = worktree_app();
+        assert_eq!(app.handle_key(Key::Enter), Effect::Switch("p1".to_string()));
+        select_drill(&mut app, 1);
+        select_drill_forward(&mut app, 1);
+        assert_eq!(
+            app.handle_key(Key::Enter),
+            Effect::Restore(std::path::PathBuf::from("/wt/a"))
+        );
+    }
+
+    fn select_drill_forward(app: &mut App, n: usize) {
+        for _ in 0..n {
+            app.handle_key(Key::Char('j'));
+        }
+    }
+
+    #[test]
+    fn x_on_worktree_arms_confirm_remove_and_y_removes_without_force() {
+        let mut app = worktree_app();
+        select_drill(&mut app, 2);
+        assert_eq!(app.handle_key(Key::Char('x')), Effect::None);
+        assert_eq!(app.mode(), Mode::ConfirmRemove);
+        let pending = app.pending_remove().unwrap();
+        assert!(!pending.force);
+        assert_eq!(pending.reason, "");
+        assert_eq!(pending.worktree.path, std::path::PathBuf::from("/wt/a"));
+
+        let effect = app.handle_key(Key::Char('y'));
+        assert_eq!(
+            effect,
+            Effect::RemoveWorktree {
+                worktree: wt("/wt/a", false),
+                force: false
+            }
+        );
+        assert_eq!(app.mode(), Mode::Normal);
+        assert!(app.pending_remove().is_none());
+    }
+
+    #[test]
+    fn confirm_remove_cancels_on_any_other_key() {
+        let mut app = worktree_app();
+        select_drill(&mut app, 2);
+        app.handle_key(Key::Char('x'));
+        assert_eq!(app.handle_key(Key::Char('n')), Effect::None);
+        assert_eq!(app.mode(), Mode::Normal);
+        assert!(app.pending_remove().is_none());
+        assert_eq!(app.view(), View::Drilled);
+    }
+
+    #[test]
+    fn arm_force_remove_then_y_removes_with_force() {
+        let mut app = worktree_app();
+        app.arm_force_remove(wt("/wt/a", false), "dirty".to_string());
+        assert_eq!(app.mode(), Mode::ConfirmRemove);
+        let pending = app.pending_remove().unwrap();
+        assert!(pending.force);
+        assert_eq!(pending.reason, "dirty");
+        assert_eq!(
+            app.handle_key(Key::Char('Y')),
+            Effect::RemoveWorktree {
+                worktree: wt("/wt/a", false),
+                force: true
+            }
+        );
+        assert_eq!(app.mode(), Mode::Normal);
+    }
+
+    #[test]
+    fn x_on_a_removing_worktree_does_nothing() {
+        let mut app = worktree_app();
+        select_drill(&mut app, 2);
+        app.mark_removing(std::path::PathBuf::from("/wt/a"));
+        assert!(app.is_removing(std::path::Path::new("/wt/a")));
+        assert!(!app.is_removing(std::path::Path::new("/wt/gone")));
+        assert_eq!(app.handle_key(Key::Char('x')), Effect::None);
+        assert_eq!(app.mode(), Mode::Normal);
+    }
+
+    #[test]
+    fn finish_remove_true_drops_the_row_and_clamps_selection() {
+        let mut app = worktree_app();
+        select_drill(&mut app, 3);
+        let gone = std::path::PathBuf::from("/wt/gone");
+        app.mark_removing(gone.clone());
+        app.finish_remove(&gone, true);
+        assert!(!app.is_removing(&gone));
+        assert_eq!(app.drilled_worktrees().len(), 1);
+        assert_eq!(app.drill_selected(), 2);
+    }
+
+    #[test]
+    fn finish_remove_false_keeps_the_row_but_unmarks_it() {
+        let mut app = worktree_app();
+        let a = std::path::PathBuf::from("/wt/a");
+        app.mark_removing(a.clone());
+        app.finish_remove(&a, false);
+        assert!(!app.is_removing(&a));
+        assert_eq!(app.drilled_worktrees().len(), 2);
+    }
+
+    #[test]
+    fn set_rows_keeps_worktree_rows() {
+        let mut app = worktree_app();
+        app.set_rows(vec![
+            row_with("p1", "p", "merged", "-"),
+            row_with("q1", "q", "merged", "-"),
+        ]);
+        assert_eq!(app.view(), View::Drilled);
+        assert_eq!(app.drilled_items().len(), 3);
+    }
+
+    #[test]
+    fn o_on_a_worktree_row_does_nothing() {
+        let mut app = worktree_app();
+        select_drill(&mut app, 2);
+        assert_eq!(app.drilled_selected_name(), None);
+        assert_eq!(app.handle_key(Key::Char('o')), Effect::None);
     }
 }
