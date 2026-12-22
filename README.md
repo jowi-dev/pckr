@@ -51,8 +51,9 @@ NORMAL mode (flat view):
 |---|---|
 | `j` / `k` / arrows | Move selection |
 | `enter` | Switch to selected session, exit |
-| `x` | Kill selected session (+ worktree cleanup), refresh — asks for confirmation unless `tm` classifies it safe to reap |
+| `x` | Kill selected session (+ worktree cleanup) in the background — asks for confirmation unless `tm` classifies it safe to reap. See [Kill confirmation](#kill-confirmation) |
 | `o` | Open the selected session's pull request in the browser (`gh pr view --web`); stays in the picker |
+| `r` | Refresh the list |
 | `g` | Jump to root session of the current session, exit |
 | `1`-`9` | Jump to and switch to the Nth visible row |
 | `i` | Enter INSERT (filter) mode |
@@ -75,6 +76,7 @@ Tiled view, TILES focus (tile grid):
 | `h` / `l` / left/right arrows | Move across tiles |
 | `/` | Search projects by name; typed letters narrow the tiles, `enter` opens the selected match, `esc` cancels |
 | `enter` / `j` | Open the selected project's session list |
+| `r` | Refresh the list |
 | `t` | Switch to flat view |
 | `g` | Jump to root session of the current session, exit |
 | `q` / `esc` | Quit |
@@ -97,6 +99,7 @@ Tiled view, SESSIONS focus (drilled session list):
 | `enter` | Switch to selected session, exit |
 | `x` | Kill selected session, same tiered confirmation as flat view |
 | `o` | Open the selected session's pull request in the browser (`gh pr view --web`); stays in the picker |
+| `r` | Refresh the list |
 | `h` / `esc` | Back to tiles |
 | `t` | Switch to flat view |
 | `q` | Quit |
@@ -251,13 +254,23 @@ session before killing it:
 
 | Tier | Meaning | Behavior |
 |---|---|---|
-| `safe` | Nothing important running | Kills + cleans up worktree silently |
+| `safe` | Nothing important running | Kills + cleans up worktree without asking |
 | `live-run` | A live task is running in the session | Prompts for confirmation |
 | `root-session` | The per-project hub session other sessions jump back to | Prompts for confirmation |
 | `unknown` | `tm` couldn't classify it (or isn't installed) | Prompts for confirmation |
 
 Without `tm` on `PATH`, every kill falls into `unknown` and prompts — that's
-the safe default. The tier contract (the exact tokens and their meaning) is
+the safe default.
+
+The kill itself runs in the background. Once a kill is approved, pckr draws
+the row struck through and in gray and starts a detached `pckr kill
+<session>`. That process kills the tmux session and removes its worktree,
+and it keeps running if the popup closes. pckr does not reload the list
+after a kill, so you can mark several sessions in a row without waiting and
+without the rows moving under the cursor. Press `r` to refresh the list and
+drop the sessions that are gone.
+
+The tier contract (the exact tokens and their meaning) is
 pinned in tskmstr's `docs/decisions/0005-kill-safety-classification.md`; pckr
 just consumes it.
 

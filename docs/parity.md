@@ -134,6 +134,12 @@ its refs.
    instead of killing (see TUI behavior). The CLI `pckr kill <session>`
    subcommand skips classification entirely and always proceeds straight to
    step 3.
+   TUI only: once the kill is approved, the TUI marks the row as closing
+   and starts a detached `pckr kill <session>` in its own process group,
+   which runs steps 3-6. The TUI does not wait for it and does not reload
+   the list. This is a deliberate divergence from the bash picker, which
+   blocked on the kill and reloaded after it. The detached process keeps
+   running if the popup closes.
 3. Capture `#{session_path}` BEFORE killing.
 4. `tmux kill-session -t <session>` (best-effort).
 5. If the path exists and `<path>/.git` is a file:
@@ -183,7 +189,7 @@ client to that session and never aborts the caller.
 The TUI draws rows before git status is known. BRANCH and STATUS show `…`
 until that session's result arrives. Tile unmerged counts include only rows
 whose status is known. Results come from parallel workers and are applied by
-session name, so a result for a session removed by a kill is dropped.
+session name, so a result for a session that a refresh removed is dropped.
 Quitting does not wait for workers. `pckr list` waits for every result and
 its output is unchanged, but it computes them on the same parallel workers.
 This is a deliberate divergence from the bash picker, which blocked on every
@@ -197,8 +203,10 @@ git check before drawing.
   Keys: `j`/`k` (and arrows) move selection; `enter` switch to selected
   session and exit; `x` on the current session is a silent no-op (short-
   circuits before classification); `x` on any other row classifies it (kill
-  flow above) — `safe` kills + refreshes silently, any other tier enters
-  ConfirmKill instead of killing; `o` runs `gh pr view --web` in the
+  flow above) — `safe` starts the background kill silently, any other tier
+  enters ConfirmKill instead of killing. A row whose kill has started is
+  drawn struck through and in gray and stays listed until the next refresh;
+  `x` on it does nothing. `r` refreshes the list; `o` runs `gh pr view --web` in the
   selected session's path, best-effort — the picker stays open; if `gh` is
   missing, fails, or the session has no path, a one-line `pr: <reason>`
   message replaces the prompt line until the next key; `g` jump-root of the
@@ -226,8 +234,10 @@ git check before drawing.
 - The filter persists when returning to NORMAL (digits then index into the
   filtered rows), matching the bash/fzf behavior.
 - Selection clamps into range after refresh/filter changes.
-- List refresh starts the refresh hook in the background and rebuilds the
-  list (matching fzf `reload($SELF list)` behavior after kill). When the hook
+- List refresh (`r`) starts the refresh hook in the background and rebuilds
+  the list. The bash picker reloaded after every kill; pckr reloads only on
+  `r`, so rows do not move while the user marks several sessions. A refresh
+  drops the rows of sessions that no longer exist. When the hook
   exits, the TUI re-reads the per-session `@picker_*` options and
   `@picker_usage`.
 
