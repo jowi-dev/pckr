@@ -262,12 +262,16 @@ and only the matching tiles stay visible. `backspace` deletes a character,
 clears the search (it does nothing when no tile matches), and `esc` cancels
 the search and selects the project that was selected before `/`.
 The drilled list also shows the project's sessionless worktrees as dimmed rows
-after the session rows, with restore on `enter` and delete on `x`. Delete runs
-plain `git worktree remove`. A deleted row stays listed, struck through, until
-the next refresh. If git refuses a dirty worktree, pckr shows git's reason on
-the prompt line and opens no prompt by itself; the next `x` on that row opens a
-popup where `X` runs `--force` and `C`/`esc` cancels. Force applies only to
-those rows. The kill flow for session rows is unchanged and still never forces.
+after the session rows, with restore on `enter` and delete on `x`. `x` asks no
+question for a clean worktree: it runs plain `git worktree remove` in the
+background and strikes the row through. A deleted row stays listed, struck
+through, until the next refresh. Before removing, pckr waits up to 150ms for
+`git status --porcelain` in the worktree. When that check finds modified or
+untracked files, `x` opens a popup where `y` runs `--force` and `n`/`c`/`esc`
+cancels; every other key is ignored. When the check is slower than 150ms and
+later finds changes, pckr unstrikes the row and shows the reason on the prompt
+line, and the next `x` opens the popup. Force applies only to those rows. The
+kill flow for session rows still never forces.
 
 ## Environment
 

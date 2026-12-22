@@ -2600,49 +2600,37 @@ fn drilled_list_deletes_sessionless_worktrees() {
     assert_eq!(missing.len(), 1);
     assert!(missing[0].contains("wt-4-missing"));
 
-    // a. Clean worktree: one y.
+    // a. Clean worktree: x deletes it with no prompt.
     server.send_literal(host, "jj");
     server.send_literal(host, "x");
-    wait_for(DEFAULT_TIMEOUT, capture, |t| {
-        t.contains("Delete worktree 'wt-2-clean'?")
-    });
-    server.send_literal(host, "y");
     wait_for(
         DEFAULT_TIMEOUT,
         || worktree_list(&repo),
         |l| !l.contains("wt-2-clean"),
     );
     assert!(!wt2.exists(), "clean worktree dir must be gone");
+    assert!(!capture().contains("Force delete worktree"));
     // The deleted row stays listed (struck through) until the next refresh,
     // so the cursor stays on it and the rows below do not shift. x on it does
     // nothing.
     server.send_literal(host, "x");
     std::thread::sleep(Duration::from_millis(300));
-    assert!(!capture().contains("Delete worktree"));
+    assert!(!capture().contains("Force delete worktree"));
     assert!(capture().contains("wt-2-clean"));
     server.send_literal(host, "j");
 
-    // b. Dirty worktree: git refuses, second prompt, n keeps it.
-    server.send_literal(host, "x");
-    wait_for(DEFAULT_TIMEOUT, capture, |t| {
-        t.contains("Delete worktree 'wt-3-dirty'?")
-    });
-    server.send_literal(host, "y");
-    // git's refusal goes to the status line; no prompt opens by itself.
-    wait_for(DEFAULT_TIMEOUT, capture, |t| {
-        t.contains("modified or untracked") && t.contains("press x again to force")
-    });
-    assert!(!capture().contains("Force delete worktree"));
+    // b. Dirty worktree: x opens the force popup at once.
     server.send_literal(host, "x");
     wait_for(DEFAULT_TIMEOUT, capture, |t| {
         t.contains("Force delete worktree 'wt-3-dirty'?") && t.contains("modified or untracked")
     });
-    assert!(capture().contains("[X] Delete anyway"));
-    // A stray y does not force the delete; C cancels.
-    server.send_literal(host, "y");
+    assert!(capture().contains("[Y] Delete anyway"));
+    // The x and j the user taps to delete rows do not force the delete; n
+    // cancels.
+    server.send_literal(host, "xjx");
     std::thread::sleep(Duration::from_millis(300));
-    assert!(capture().contains("[X] Delete anyway"));
-    server.send_literal(host, "c");
+    assert!(capture().contains("[Y] Delete anyway"));
+    server.send_literal(host, "n");
     wait_for(DEFAULT_TIMEOUT, capture, |t| {
         !t.contains("Force delete worktree") && t.contains("SESSIONS —")
     });
@@ -2653,12 +2641,12 @@ fn drilled_list_deletes_sessionless_worktrees() {
     );
     assert!(worktree_list(&repo).contains("wt-3-dirty"));
 
-    // The refusal is remembered, so x goes straight to the force prompt.
+    // x reopens the popup, and y forces the delete.
     server.send_literal(host, "x");
     wait_for(DEFAULT_TIMEOUT, capture, |t| {
         t.contains("Force delete worktree 'wt-3-dirty'?")
     });
-    server.send_literal(host, "X");
+    server.send_literal(host, "y");
     wait_for(
         DEFAULT_TIMEOUT,
         || worktree_list(&repo),
@@ -2668,15 +2656,10 @@ fn drilled_list_deletes_sessionless_worktrees() {
         !wt3.exists(),
         "forced delete must remove the dirty worktree"
     );
-    assert!(!worktree_list(&repo).contains("wt-3-dirty"));
 
-    // c. Missing worktree: clear the admin entry.
+    // c. Missing worktree: x clears the admin entry with no prompt.
     server.send_literal(host, "j");
     server.send_literal(host, "x");
-    wait_for(DEFAULT_TIMEOUT, capture, |t| {
-        t.contains("Clear missing worktree 'wt-4-missing'?")
-    });
-    server.send_literal(host, "y");
     wait_for(
         DEFAULT_TIMEOUT,
         || worktree_list(&repo),

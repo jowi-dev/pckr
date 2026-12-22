@@ -120,6 +120,24 @@ pub fn classify_remove_error(stderr: &str) -> RemoveError {
     }
 }
 
+/// True when the worktree has modified tracked files or untracked files,
+/// which is when a plain `git worktree remove` refuses. Ignored files do not
+/// count, because git removes them without `--force`. Runs
+/// `git status --porcelain` in the worktree; an error carries git's stderr,
+/// or the spawn error when git cannot start.
+pub fn has_changes(wt: &LinkedWorktree) -> Result<bool, String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(&wt.path)
+        .args(["status", "--porcelain", "--ignore-submodules=none"])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+    }
+    Ok(!output.stdout.is_empty())
+}
+
 /// Removes a linked worktree. For a missing worktree it runs `git worktree
 /// prune` in `wt.repo`. Otherwise it runs `git worktree remove` (with
 /// `--force` when `force` is true), then prunes best-effort. A failed remove
@@ -438,5 +456,34 @@ mod tests {
         assert!(found[0].missing);
         assert_eq!(remove(&found[0], false), Ok(()));
         assert!(linked_worktrees(&repo.join(".git"), &repo).is_empty());
+    }
+
+    #[test]
+    fn has_changes_matches_what_git_worktree_remove_refuses() {
+        let scratch = ScratchDir::new("has-changes");
+        let repo = repo_with_commit(&scratch);
+        std::fs::write(repo.join(".gitignore"), "*.log\n").unwrap();
+        git_ok(&repo, &["add", ".gitignore"]);
+        git_ok(&repo, &["commit", "-q", "-m", "ignore logs"]);
+        let clean = add_worktree(&scratch, &repo, "clean");
+        let modified = add_worktree(&scratch, &repo, "modified");
+        let untracked = add_worktree(&scratch, &repo, "untracked");
+        let ignored = add_worktree(&scratch, &repo, "ignored");
+        std::fs::write(modified.join("file.txt"), "changed\n").unwrap();
+        std::fs::write(untracked.join("new.txt"), "new\n").unwrap();
+        std::fs::write(ignored.join("run.log"), "log\n").unwrap();
+
+        let check = |path: &Path| {
+            has_changes(&LinkedWorktree {
+                path: path.to_path_buf(),
+                repo: repo.clone(),
+                missing: false,
+            })
+        };
+        assert_eq!(check(&clean), Ok(false));
+        assert_eq!(check(&modified), Ok(true));
+        assert_eq!(check(&untracked), Ok(true));
+        assert_eq!(check(&ignored), Ok(false));
+        assert!(check(&scratch.path.join("not-a-worktree")).is_err());
     }
 }

@@ -97,7 +97,7 @@ Tiled view, SESSIONS focus (drilled session list):
 |---|---|
 | `j` / `k` | Move selection |
 | `enter` | Switch to selected session, exit. On a sessionless worktree row, restore it as a new session and switch to it |
-| `x` | Kill selected session, same tiered confirmation as flat view. On a sessionless worktree row, delete the worktree after a y/N prompt |
+| `x` | Kill selected session, same tiered confirmation as flat view. On a sessionless worktree row, delete the worktree with no prompt, or open the force popup if it has changes |
 | `o` | Open the selected session's pull request in the browser (`gh pr view --web`); stays in the picker |
 | `r` | Refresh the list |
 | `h` / `esc` | Back to tiles |
@@ -150,14 +150,20 @@ as one of these rows, and a project with no sessions still gets no tile.
 `enter` on a row restores it: pckr starts a session in the worktree
 directory and switches to it. The session name is the directory name with
 `.` and `:` replaced by `-`, plus a `-2`, `-3`, and so on suffix if a session
-with that name already exists. `x` asks y/N and runs plain
-`git worktree remove`. If git refuses because the worktree has modified or
-untracked files, pckr shows git's reason on the prompt line and opens no
-prompt by itself, so the keys you are pressing keep working. Press `x` on
-that row again to open a popup that shows git's reason: `X` runs
-`git worktree remove --force` and `C` or `esc` cancels. The popup ignores
-every other key, so a stray `y` cannot force the delete. This force step applies only to sessionless
-rows. Session rows keep the plain remove in the kill flow. `x` on a missing
+with that name already exists.
+
+`x` deletes the worktree with no prompt. pckr first runs
+`git status --porcelain` in the worktree and waits up to 150ms for it. A
+clean worktree is struck through at once while plain `git worktree remove`
+runs in the background. A worktree with modified or untracked files opens a
+popup instead: `y` runs `git worktree remove --force`, and `n`, `c`, or `esc`
+cancels. The popup ignores every other key, so tapping `x` and `j` down the
+list cannot force a delete. After a cancel, `x` on that row reopens the
+popup. If the check takes longer than 150ms, the row is struck through
+anyway. If the check then finds changes, the row is unstruck and the prompt
+line says to press `x` again, which opens the popup. This force step applies
+only to sessionless rows. Session rows keep the plain remove in the kill
+flow. `x` on a missing
 worktree runs `git worktree prune` to clear its entry. `enter` on a missing
 worktree does not start a session; pckr shows
 `restore: worktree directory is gone` instead.
