@@ -1946,18 +1946,11 @@ mod tests {
     fn enter_on_worktree_restores_and_on_session_still_switches() {
         let mut app = worktree_app();
         assert_eq!(app.handle_key(Key::Enter), Effect::Switch("p1".to_string()));
-        select_drill(&mut app, 1);
-        select_drill_forward(&mut app, 1);
+        select_drill(&mut app, 2);
         assert_eq!(
             app.handle_key(Key::Enter),
             Effect::Restore(std::path::PathBuf::from("/wt/a"))
         );
-    }
-
-    fn select_drill_forward(app: &mut App, n: usize) {
-        for _ in 0..n {
-            app.handle_key(Key::Char('j'));
-        }
     }
 
     #[test]
