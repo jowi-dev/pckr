@@ -155,7 +155,9 @@ with that name already exists. `x` asks y/N and runs plain
 untracked files, pckr shows git's reason and asks a second y/N, and `y` runs
 `git worktree remove --force`. This force step applies only to sessionless
 rows. Session rows keep the plain remove in the kill flow. `x` on a missing
-worktree runs `git worktree prune` to clear its entry.
+worktree runs `git worktree prune` to clear its entry. `enter` on a missing
+worktree does not start a session; pckr shows
+`restore: worktree directory is gone` instead.
 
 ## Plugin contract
 

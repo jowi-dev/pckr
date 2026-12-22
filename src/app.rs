@@ -780,6 +780,14 @@ impl App {
             }
             Key::Enter => match self.drilled_items().get(self.drill_selected) {
                 Some(DrillItem::Session(r)) => Effect::Switch(r.name.clone()),
+                // tmux starts a session even when its start directory does not
+                // exist, and the pane falls back to $HOME. Restoring a missing
+                // worktree would create a session named after it whose path
+                // hides the `[missing]` row, so refuse here instead.
+                Some(DrillItem::Worktree(w)) if w.missing => {
+                    self.set_status_message("restore: worktree directory is gone".to_string());
+                    Effect::None
+                }
                 Some(DrillItem::Worktree(w)) => Effect::Restore(w.path.clone()),
                 None => Effect::None,
             },
@@ -1950,6 +1958,17 @@ mod tests {
         assert_eq!(
             app.handle_key(Key::Enter),
             Effect::Restore(std::path::PathBuf::from("/wt/a"))
+        );
+    }
+
+    #[test]
+    fn enter_on_missing_worktree_shows_a_status_message_instead_of_restoring() {
+        let mut app = worktree_app();
+        select_drill(&mut app, 3);
+        assert_eq!(app.handle_key(Key::Enter), Effect::None);
+        assert_eq!(
+            app.status_message(),
+            Some("restore: worktree directory is gone")
         );
     }
 
