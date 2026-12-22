@@ -590,7 +590,8 @@ pub fn build_disk_info(projects: &[(String, PathBuf)], now: u64) -> HashMap<Stri
 /// Linked worktrees without a tmux session, per project. For each project
 /// in `projects` it finds the git common dir with `disk::common_dir`, lists the
 /// linked worktrees from the admin entries in that dir, and drops every
-/// worktree whose path is the path of one of `jobs`. Projects with no common
+/// worktree that contains the path of one of `jobs` (see
+/// `worktree::sessionless`). Projects with no common
 /// dir are skipped. This reads files only and runs no git, like
 /// `build_disk_info` (except where `disk::common_dir` falls back to
 /// `git rev-parse`).

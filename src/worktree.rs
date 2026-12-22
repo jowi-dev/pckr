@@ -65,9 +65,11 @@ pub fn linked_worktrees(common_dir: &Path, repo: &Path) -> Vec<LinkedWorktree> {
     found
 }
 
-/// Drops the worktrees whose path equals one of `session_paths`, keeping the
-/// input order. Paths are compared after `std::fs::canonicalize`, using the raw
-/// path when canonicalize fails.
+/// Drops the worktrees that have a session, keeping the input order. A
+/// worktree has a session when one of `session_paths` is the worktree path or
+/// lies under it, because a session started in `<worktree>/web` still belongs
+/// to that worktree. Paths are compared component by component after
+/// `std::fs::canonicalize`, using the raw path when canonicalize fails.
 pub fn sessionless(
     worktrees: Vec<LinkedWorktree>,
     session_paths: &[PathBuf],
@@ -76,7 +78,10 @@ pub fn sessionless(
     let sessions: Vec<PathBuf> = session_paths.iter().map(|p| canon(p)).collect();
     worktrees
         .into_iter()
-        .filter(|w| !sessions.contains(&canon(&w.path)))
+        .filter(|w| {
+            let wt = canon(&w.path);
+            !sessions.iter().any(|s| s.starts_with(&wt))
+        })
         .collect()
 }
 
@@ -332,6 +337,13 @@ mod tests {
         let via = scratch.path.join("b").join("..").join("a");
         let kept = sessionless(vec![mk(&b), mk(&a)], &[via]);
         assert_eq!(kept, vec![mk(&b)]);
+    }
+
+    #[test]
+    fn sessionless_drops_worktrees_with_a_session_in_a_subdirectory() {
+        let input = vec![wt("/nope/one"), wt("/nope/two"), wt("/nope/twofold")];
+        let kept = sessionless(input, &[PathBuf::from("/nope/two/web")]);
+        assert_eq!(kept, vec![wt("/nope/one"), wt("/nope/twofold")]);
     }
 
     #[test]
