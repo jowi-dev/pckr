@@ -587,6 +587,33 @@ pub fn build_disk_info(projects: &[(String, PathBuf)], now: u64) -> HashMap<Stri
     info
 }
 
+/// Linked worktrees without a tmux session, per project. For each project
+/// in `projects` it finds the git common dir with `disk::common_dir`, lists the
+/// linked worktrees from the admin entries in that dir, and drops every
+/// worktree whose path is the path of one of `jobs`. Projects with no common
+/// dir are skipped. This reads files only and runs no git, like
+/// `build_disk_info` (except where `disk::common_dir` falls back to
+/// `git rev-parse`).
+#[allow(dead_code)]
+pub fn build_worktree_info(
+    projects: &[(String, PathBuf)],
+    jobs: &[StatusJob],
+) -> HashMap<String, Vec<crate::worktree::LinkedWorktree>> {
+    let session_paths: Vec<PathBuf> = jobs.iter().map(|j| j.path.clone()).collect();
+    let mut info = HashMap::new();
+    for (project, root) in projects {
+        let Some(common) = disk::common_dir(root) else {
+            continue;
+        };
+        let linked = crate::worktree::linked_worktrees(&common, root);
+        info.insert(
+            project.clone(),
+            crate::worktree::sessionless(linked, &session_paths),
+        );
+    }
+    info
+}
+
 /// Reads the global `@picker_usage` tmux option verbatim. Returns None if
 /// unset or empty; the value is rendered on its own line directly under the
 /// top help line of the TUI.
