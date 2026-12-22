@@ -96,8 +96,8 @@ Tiled view, SESSIONS focus (drilled session list):
 | Key | Action |
 |---|---|
 | `j` / `k` | Move selection |
-| `enter` | Switch to selected session, exit |
-| `x` | Kill selected session, same tiered confirmation as flat view |
+| `enter` | Switch to selected session, exit. On a sessionless worktree row, restore it as a new session and switch to it |
+| `x` | Kill selected session, same tiered confirmation as flat view. On a sessionless worktree row, delete the worktree after a y/N prompt |
 | `o` | Open the selected session's pull request in the browser (`gh pr view --web`); stays in the picker |
 | `r` | Refresh the list |
 | `h` / `esc` | Back to tiles |
@@ -141,6 +141,21 @@ selected project's session list under a breadcrumb `tiles › <project>`;
 pressing `h` or `esc` returns to the full tile grid. The selected tile is
 filled in reverse video. The filter (`i`, INSERT mode) applies to the flat
 view only.
+
+The drilled list also shows the project's worktrees that have no tmux
+session. They appear as dimmed rows after the session rows, with the
+directory name, a `[no session]` marker, and the full path. A worktree whose
+directory is gone shows `[missing]` instead. The main checkout never appears
+as one of these rows, and a project with no sessions still gets no tile.
+`enter` on a row restores it: pckr starts a session in the worktree
+directory and switches to it. The session name is the directory name with
+`.` and `:` replaced by `-`, plus a `-2`, `-3`, and so on suffix if a session
+with that name already exists. `x` asks y/N and runs plain
+`git worktree remove`. If git refuses because the worktree has modified or
+untracked files, pckr shows git's reason and asks a second y/N, and `y` runs
+`git worktree remove --force`. This force step applies only to sessionless
+rows. Session rows keep the plain remove in the kill flow. `x` on a missing
+worktree runs `git worktree prune` to clear its entry.
 
 ## Plugin contract
 

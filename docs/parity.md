@@ -261,6 +261,11 @@ and only the matching tiles stay visible. `backspace` deletes a character,
 `left`/`right` move between the matches, `enter` opens the selected match and
 clears the search (it does nothing when no tile matches), and `esc` cancels
 the search and selects the project that was selected before `/`.
+The drilled list also shows the project's sessionless worktrees as dimmed rows
+after the session rows, with restore on `enter` and delete on `x`. Delete runs
+plain `git worktree remove`. If git refuses a dirty worktree, a second
+confirmation runs `--force`; this applies only to those rows. The kill flow for
+session rows is unchanged and still never forces.
 
 ## Environment
 
