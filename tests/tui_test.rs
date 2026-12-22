@@ -351,7 +351,7 @@ fn list_rendering_shows_header_help_sessions_and_current_marker() {
     );
 
     assert!(text.contains(
-        "NORMAL — enter:switch | x:kill | o:pr | g:root | t:tiles | 1-9:jump | i:filter | q/esc:quit | [merged]=safe to close"
+        "NORMAL — enter:switch | x:kill | o:pr | r:refresh | g:root | t:tiles | 1-9:jump | i:filter | q/esc:quit | [merged]=safe to close"
     ));
     assert!(text.contains("SESSION"), "header must be rendered:\n{text}");
     assert!(text.contains("[N] session >"));
@@ -655,23 +655,16 @@ fn usage_header_renders_picker_usage_and_rereads_on_refresh() {
         "@picker_usage must be rendered:\n{text}"
     );
 
-    // Update the usage option, then kill session-a (safe tier) to force a
-    // refresh. Sessions list alphabetically, so pckr-host is row 0 and
-    // session-a row 1.
+    // Update the usage option, then press `r` to refresh the list.
     server.tmux_ok(&["set-option", "-g", "@picker_usage", "claude 40%"]);
-    server.send_literal("pckr-host", "j");
-    server.send_literal("pckr-host", "x");
+    server.send_literal("pckr-host", "r");
 
     let text = wait_for(
         DEFAULT_TIMEOUT,
         || server.capture_pane("pckr-host"),
-        |t| t.contains("claude 40%") && !t.contains("session-a"),
+        |t| t.contains("claude 40%"),
     );
 
-    assert!(
-        !text.contains("session-a"),
-        "session-a must be gone after kill:\n{text}"
-    );
     assert!(
         text.contains("claude 40%"),
         "@picker_usage must update to new value after refresh:\n{text}"
@@ -1029,6 +1022,73 @@ fn kill_removes_session_worktree_directory_and_worktree_registration_when_tier_i
 }
 
 #[test]
+fn kill_runs_in_background_so_several_sessions_close_without_waiting() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let server = TestServer::new("killbg");
+
+    let stub_dir = stub_tm_dir(
+        "killbg-safe-stub",
+        "echo safe\necho classified as safe by stub\nexit 0",
+    );
+
+    let dir_a = fresh_dir("killbg-a");
+    let dir_b = fresh_dir("killbg-b");
+    let dir_c = fresh_dir("killbg-c");
+    let dir_host = fresh_dir("killbg-host");
+    server.new_session("bg-a", &dir_a, &["sh"]);
+    server.new_session("bg-b", &dir_b, &["sh"]);
+    server.new_session("bg-c", &dir_c, &["sh"]);
+    let argv = pckr_argv_with_stub(&server.socket, &stub_dir);
+    let argv_ref: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
+    server.new_session("pckr-host", &dir_host, &argv_ref);
+
+    enter_flat_view(&server, "pckr-host");
+    wait_for(
+        DEFAULT_TIMEOUT,
+        || server.capture_pane("pckr-host"),
+        |t| t.contains("bg-c"),
+    );
+
+    // Rows sort alphabetically: bg-a, bg-b, bg-c, pckr-host. Mark bg-a and
+    // bg-b one after the other, without waiting for either kill to finish.
+    server.send_literal("pckr-host", "x");
+    server.send_literal("pckr-host", "j");
+    server.send_literal("pckr-host", "x");
+
+    wait_for(
+        DEFAULT_TIMEOUT,
+        || server.session_names().join(","),
+        |names| !names.split(',').any(|n| n == "bg-a" || n == "bg-b"),
+    );
+    let sessions = server.session_names();
+    assert!(
+        sessions.contains(&"bg-c".to_string()),
+        "only the marked sessions may be killed; sessions: {sessions:?}"
+    );
+
+    // The picker does not reload after a kill, so the closed rows stay on
+    // screen until `r`.
+    let text = server.capture_pane("pckr-host");
+    assert!(
+        text.contains("bg-a") && text.contains("bg-b"),
+        "closed rows must stay listed until a refresh:\n{text}"
+    );
+
+    server.send_literal("pckr-host", "r");
+    let text = wait_for(
+        DEFAULT_TIMEOUT,
+        || server.capture_pane("pckr-host"),
+        |t| !t.contains("bg-a") && !t.contains("bg-b"),
+    );
+    assert!(
+        text.contains("bg-c"),
+        "refresh must keep the session that was not killed:\n{text}"
+    );
+
+    server.send_key("pckr-host", "q");
+}
+
+#[test]
 fn kill_prompts_and_respects_decline_then_confirm_when_tier_is_live_run() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let server = TestServer::new("killliverun");
@@ -1140,9 +1200,12 @@ fn kill_prompts_and_respects_decline_then_confirm_when_tier_is_live_run() {
         !sessions.contains(&"wt-target".to_string()),
         "confirming the kill must remove wt-target; sessions: {sessions:?}"
     );
-    assert!(
-        !worktree_dir.exists(),
-        "confirming the kill must remove the worktree directory"
+    // The kill runs in a background process that removes the worktree after
+    // it kills the session, so the directory can outlive the session.
+    wait_for(
+        DEFAULT_TIMEOUT,
+        || worktree_dir.exists().to_string(),
+        |exists| exists == "false",
     );
     let worktree_list =
         String::from_utf8_lossy(&git(&main_repo, &["worktree", "list"]).stdout).to_string();
@@ -1479,7 +1542,7 @@ fn tiled_view_drill_in_and_switch() {
         "no session table header before drilling in:\n{text}"
     );
     assert!(
-        text.contains("TILES — h/l:project | /:search | enter:open | t:flat | g:root | q/esc:quit"),
+        text.contains("TILES — h/l:project | /:search | enter:open | r:refresh | t:flat | g:root | q/esc:quit"),
         "tiled help line must be rendered:\n{text}"
     );
     assert!(text.contains("[T] project >"));
@@ -1494,7 +1557,7 @@ fn tiled_view_drill_in_and_switch() {
         |t| t.contains("SESSIONS —") && t.contains("sess-b1") && t.contains("tiles › proj-bbb"),
     );
     assert!(text.contains(
-        "SESSIONS — j/k:move | enter:switch | x:kill | o:pr | h/esc:back | t:flat | q:quit"
+        "SESSIONS — j/k:move | enter:switch | x:kill | o:pr | r:refresh | h/esc:back | t:flat | q:quit"
     ));
     assert!(text.contains("[T] session >"));
     assert!(
@@ -1764,7 +1827,7 @@ fn launch_renders_tiles_and_t_toggles_flat() {
         |t| t.contains("NORMAL — enter:switch"),
     );
     assert!(text.contains(
-        "NORMAL — enter:switch | x:kill | o:pr | g:root | t:tiles | 1-9:jump | i:filter | q/esc:quit | [merged]=safe to close"
+        "NORMAL — enter:switch | x:kill | o:pr | r:refresh | g:root | t:tiles | 1-9:jump | i:filter | q/esc:quit | [merged]=safe to close"
     ));
 
     // t: flat -> tiles.

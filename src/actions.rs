@@ -1,7 +1,8 @@
 //! Kill and root-session/jump-root flows.
 
+use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use crate::gitinfo;
 use crate::tmux::Tmux;
@@ -48,6 +49,29 @@ pub fn kill_session(tmux: &Tmux, name: &str) {
         .arg(&main_repo)
         .args(["worktree", "prune"])
         .output();
+}
+
+/// Starts a detached `pckr kill <name>` and returns without waiting, so the
+/// TUI stays responsive while git removes a large worktree. The child gets
+/// its own process group, so it keeps running after the popup closes (the
+/// tty hangup signal targets the popup's foreground group). A thread reaps
+/// the child if pckr is still running when it exits. Returns an error
+/// message when the child cannot be started.
+pub fn spawn_kill(name: &str) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("kill: cannot find pckr binary: {e}"))?;
+    let mut child = Command::new(exe)
+        .arg("kill")
+        .arg(name)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .map_err(|e| format!("kill: cannot start background kill for '{name}': {e}"))?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 /// Root-session resolution (docs/parity.md "root-session / jump-root"):

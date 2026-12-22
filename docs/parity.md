@@ -193,7 +193,7 @@ git check before drawing.
 
 - NORMAL mode (flat view, one `t` from launch): status line
   `[N] session >`; header/help line
-  `NORMAL — enter:switch | x:kill | o:pr | g:root | t:tiles | 1-9:jump | i:filter | q/esc:quit | [merged]=safe to close`.
+  `NORMAL — enter:switch | x:kill | o:pr | r:refresh | g:root | t:tiles | 1-9:jump | i:filter | q/esc:quit | [merged]=safe to close`.
   Keys: `j`/`k` (and arrows) move selection; `enter` switch to selected
   session and exit; `x` on the current session is a silent no-op (short-
   circuits before classification); `x` on any other row classifies it (kill

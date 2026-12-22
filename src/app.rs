@@ -74,7 +74,8 @@ pub struct ProjectTile {
 pub enum Effect {
     /// Switch the tmux client to this session name and exit.
     Switch(String),
-    /// Kill this session, then the caller must refresh rows.
+    /// Kill this session: the caller marks the row as closing (see
+    /// `App::mark_closing`) and runs the kill in the background.
     Kill(String),
     /// Classify this session's kill-safety tier before killing it.
     RequestKill(String),
@@ -82,6 +83,8 @@ pub enum Effect {
     OpenPr(String),
     /// Jump to the root session of the CURRENT session, then exit.
     JumpRoot,
+    /// Rebuild the session list from tmux.
+    Refresh,
     /// Quit without switching.
     Quit,
     /// No externally visible effect; redraw only.
@@ -109,6 +112,9 @@ pub struct App {
     tile_search: String,
     /// Project selected when `/` started the search, restored by `Esc`.
     tile_search_origin: Option<String>,
+    /// Sessions whose kill is running in the background. Their rows render
+    /// struck through and grayed out, and `x` ignores them.
+    closing: std::collections::HashSet<String>,
 }
 
 /// Case-insensitive, non-contiguous subsequence match: every char of
@@ -168,6 +174,7 @@ impl App {
             status_message: None,
             tile_search: String::new(),
             tile_search_origin: None,
+            closing: std::collections::HashSet::new(),
         }
     }
 
@@ -321,6 +328,16 @@ impl App {
         }
     }
 
+    /// Marks a session as closing after its background kill has started.
+    pub fn mark_closing(&mut self, name: String) {
+        self.closing.insert(name);
+    }
+
+    /// True when the session's background kill has started; see `mark_closing`.
+    pub fn is_closing(&self, name: &str) -> bool {
+        self.closing.contains(name)
+    }
+
     /// Arms tiered kill confirmation: records the pending kill and switches
     /// to `Mode::ConfirmKill`.
     pub fn arm_confirm_kill(&mut self, name: String, tier: KillTier, reason: String) {
@@ -338,7 +355,8 @@ impl App {
 
     /// Replaces the row list (e.g. after a refresh) and clamps selection,
     /// tile selection, and drill selection, falling back out of `Drilled`
-    /// if the drilled project's rows have vanished.
+    /// if the drilled project's rows have vanished. Closing marks are kept
+    /// only for sessions that are still listed.
     pub fn set_rows(&mut self, rows: Vec<SessionRow>) {
         let drilled_project = if self.view == View::Drilled {
             self.tiles()
@@ -348,6 +366,9 @@ impl App {
             None
         };
         self.rows = rows;
+        let rows = &self.rows;
+        self.closing
+            .retain(|name| rows.iter().any(|r| &r.name == name));
         self.clamp_selection();
         self.clamp_tile_selection();
         self.clamp_drill_selection();
@@ -500,15 +521,13 @@ impl App {
                 Some(name) => Effect::Switch(name),
                 None => Effect::None,
             },
-            Key::Char('x') => match self.selected_name() {
-                Some(name) => Effect::RequestKill(name),
-                None => Effect::None,
-            },
+            Key::Char('x') => self.request_kill(self.selected_name()),
             Key::Char('o') => match self.selected_name() {
                 Some(name) => Effect::OpenPr(name),
                 None => Effect::None,
             },
             Key::Char('g') => Effect::JumpRoot,
+            Key::Char('r') => Effect::Refresh,
             Key::Char(c) if c.is_ascii_digit() && c != '0' => {
                 let n = c.to_digit(10).unwrap() as usize;
                 self.jump_to(n);
@@ -553,6 +572,7 @@ impl App {
             }
             Key::Char('q') | Key::Esc => Effect::Quit,
             Key::Char('g') => Effect::JumpRoot,
+            Key::Char('r') => Effect::Refresh,
             _ => Effect::None,
         }
     }
@@ -643,10 +663,7 @@ impl App {
                 Some(name) => Effect::Switch(name),
                 None => Effect::None,
             },
-            Key::Char('x') => match self.drilled_selected_name() {
-                Some(name) => Effect::RequestKill(name),
-                None => Effect::None,
-            },
+            Key::Char('x') => self.request_kill(self.drilled_selected_name()),
             Key::Char('o') => match self.drilled_selected_name() {
                 Some(name) => Effect::OpenPr(name),
                 None => Effect::None,
@@ -661,6 +678,16 @@ impl App {
             }
             Key::Char('q') => Effect::Quit,
             Key::Char('g') => Effect::JumpRoot,
+            Key::Char('r') => Effect::Refresh,
+            _ => Effect::None,
+        }
+    }
+
+    /// `x` on a selected row asks the caller to classify and kill it. A row
+    /// that is already closing, or no selection at all, does nothing.
+    fn request_kill(&self, name: Option<String>) -> Effect {
+        match name {
+            Some(name) if !self.is_closing(&name) => Effect::RequestKill(name),
             _ => Effect::None,
         }
     }
@@ -1612,5 +1639,88 @@ mod tests {
             "up and down do nothing while searching"
         );
         assert_eq!(app.mode(), Mode::TileSearch);
+    }
+
+    #[test]
+    fn r_requests_refresh_in_flat_tiles_and_drilled_views() {
+        let mut app = App::new(vec![row_with("a1", "proj-a", "merged", "-")]);
+        assert_eq!(app.view(), View::Tiles);
+        assert_eq!(app.handle_key(Key::Char('r')), Effect::Refresh);
+
+        app.handle_key(Key::Enter);
+        assert_eq!(app.view(), View::Drilled);
+        assert_eq!(app.handle_key(Key::Char('r')), Effect::Refresh);
+
+        app.handle_key(Key::Char('t'));
+        assert_eq!(app.view(), View::Flat);
+        assert_eq!(app.handle_key(Key::Char('r')), Effect::Refresh);
+    }
+
+    #[test]
+    fn r_in_insert_mode_types_into_the_filter() {
+        let mut app = App::new(rows(&["alpha", "rho"]));
+        app.handle_key(Key::Char('t'));
+        app.handle_key(Key::Char('i'));
+        let effect = app.handle_key(Key::Char('r'));
+        assert_eq!(effect, Effect::None);
+        assert_eq!(app.filter(), "r");
+    }
+
+    #[test]
+    fn mark_closing_flags_only_the_named_session() {
+        let mut app = App::new(rows(&["alpha", "beta"]));
+        assert!(!app.is_closing("alpha"));
+        app.mark_closing("alpha".to_string());
+        assert!(app.is_closing("alpha"));
+        assert!(!app.is_closing("beta"));
+    }
+
+    #[test]
+    fn x_on_a_closing_row_does_nothing_in_flat_view() {
+        let mut app = App::new(rows(&["alpha", "beta"]));
+        app.handle_key(Key::Char('t'));
+        app.mark_closing("alpha".to_string());
+        assert_eq!(app.handle_key(Key::Char('x')), Effect::None);
+        app.handle_key(Key::Char('j'));
+        assert_eq!(
+            app.handle_key(Key::Char('x')),
+            Effect::RequestKill("beta".to_string())
+        );
+    }
+
+    #[test]
+    fn x_on_a_closing_row_does_nothing_in_drilled_view() {
+        let mut app = App::new(vec![
+            row_with("a1", "proj-a", "merged", "-"),
+            row_with("a2", "proj-a", "merged", "-"),
+        ]);
+        app.handle_key(Key::Enter);
+        app.mark_closing("a1".to_string());
+        assert_eq!(app.handle_key(Key::Char('x')), Effect::None);
+        app.handle_key(Key::Char('j'));
+        assert_eq!(
+            app.handle_key(Key::Char('x')),
+            Effect::RequestKill("a2".to_string())
+        );
+    }
+
+    #[test]
+    fn set_rows_keeps_closing_marks_only_for_sessions_still_listed() {
+        let mut app = App::new(rows(&["alpha", "beta"]));
+        app.mark_closing("alpha".to_string());
+        app.mark_closing("beta".to_string());
+
+        app.set_rows(rows(&["beta"]));
+        assert!(!app.is_closing("alpha"));
+        assert!(
+            app.is_closing("beta"),
+            "a session whose kill has not landed yet stays marked"
+        );
+
+        app.set_rows(rows(&["alpha", "beta"]));
+        assert!(
+            !app.is_closing("alpha"),
+            "a mark dropped by a refresh does not come back"
+        );
     }
 }

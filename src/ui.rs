@@ -28,13 +28,13 @@ use crate::pr;
 use crate::render;
 use crate::tmux::Tmux;
 
-const NORMAL_HELP: &str = "NORMAL — enter:switch | x:kill | o:pr | g:root | t:tiles | 1-9:jump | i:filter | q/esc:quit | [merged]=safe to close";
+const NORMAL_HELP: &str = "NORMAL — enter:switch | x:kill | o:pr | r:refresh | g:root | t:tiles | 1-9:jump | i:filter | q/esc:quit | [merged]=safe to close";
 const TILES_HELP: &str =
-    "TILES — h/l:project | /:search | enter:open | t:flat | g:root | q/esc:quit";
+    "TILES — h/l:project | /:search | enter:open | r:refresh | t:flat | g:root | q/esc:quit";
 const TILE_SEARCH_HELP: &str =
     "SEARCH — type to find a project | ←/→:move | enter:open | esc:cancel";
 const DRILLED_HELP: &str =
-    "SESSIONS — j/k:move | enter:switch | x:kill | o:pr | h/esc:back | t:flat | q:quit";
+    "SESSIONS — j/k:move | enter:switch | x:kill | o:pr | r:refresh | h/esc:back | t:flat | q:quit";
 const INSERT_HELP: &str = "INSERT — type to filter | enter:switch | esc:normal mode";
 const CONFIRM_HELP: &str = "y=kill  any other key=cancel";
 
@@ -147,14 +147,19 @@ pub fn run(tmux: &Tmux) -> io::Result<()> {
 /// `status_rx` carries background git results. Each wake drains it into the
 /// app before redrawing. While it is connected the loop polls every
 /// `STATUS_POLL_INTERVAL`; once every worker has finished it drops to
-/// `AGE_REDRAW_INTERVAL`. A kill replaces it with the receiver from the
-/// reload. Exiting never waits for workers.
+/// `AGE_REDRAW_INTERVAL`. A refresh (`r`) replaces it with the receiver from
+/// the reload. Exiting never waits for workers.
+///
+/// A kill does not reload. The loop marks the row as closing and starts a
+/// detached `pckr kill` (see `start_background_kill`), so the user can mark
+/// several sessions without waiting. Closed sessions drop out on the next
+/// refresh.
 ///
 /// `hook_rx` signals that the background refresh hook has exited. The loop
 /// then re-reads the per-session options and `@picker_usage` once and drops
 /// the receiver. It polls on the fast interval while the hook is running. A
-/// kill replaces it with the receiver from the reload, if the reload started
-/// a hook.
+/// refresh replaces it with the receiver from the reload, if the reload
+/// started a hook.
 fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     app: &mut App,
@@ -210,8 +215,8 @@ fn event_loop(
 
         match app.handle_key(key) {
             Effect::Switch(name) => return Ok(Some(name)),
-            Effect::Kill(name) => {
-                actions::kill_session(tmux, &name);
+            Effect::Kill(name) => start_background_kill(app, name),
+            Effect::Refresh => {
                 let (rx, hook) = reload(app, tmux);
                 status_rx = Some(rx);
                 hook_rx = hook;
@@ -224,10 +229,7 @@ fn event_loop(
                 }
                 let classification = kill_safety::classify(&name);
                 if classification.tier == KillTier::Safe {
-                    actions::kill_session(tmux, &name);
-                    let (rx, hook) = reload(app, tmux);
-                    status_rx = Some(rx);
-                    hook_rx = hook;
+                    start_background_kill(app, name);
                 } else {
                     app.arm_confirm_kill(name, classification.tier, classification.reason);
                 }
@@ -247,6 +249,16 @@ fn event_loop(
             Effect::Quit => return Ok(None),
             Effect::None => {}
         }
+    }
+}
+
+/// Starts the kill of `name` in a detached process and marks its row as
+/// closing. If the process cannot start, the row stays as it was and the
+/// prompt line shows the error.
+fn start_background_kill(app: &mut App, name: String) {
+    match actions::spawn_kill(&name) {
+        Ok(()) => app.mark_closing(name),
+        Err(msg) => app.set_status_message(msg),
     }
 }
 
@@ -388,7 +400,15 @@ fn draw_table(frame: &mut Frame, area: Rect, app: &App, now: u64) {
     let data_lines: Vec<Line> = filtered
         .iter()
         .enumerate()
-        .map(|(i, row)| data_line(row, &widths, i == app.selected(), now))
+        .map(|(i, row)| {
+            data_line(
+                row,
+                &widths,
+                i == app.selected(),
+                app.is_closing(&row.name),
+                now,
+            )
+        })
         .collect();
 
     let scroll = data_scroll_offset(data_lines.len(), app.selected(), data_area.height);
@@ -596,6 +616,7 @@ fn draw_drilled_list(frame: &mut Frame, area: Rect, app: &App, now: u64) {
                 row,
                 &widths,
                 drilled_focus && i == app.drill_selected(),
+                app.is_closing(&row.name),
                 now,
             )
         })
@@ -625,10 +646,13 @@ fn header_line(widths: &[usize; 12]) -> Line<'static> {
     Line::from(cells.join("  "))
 }
 
+/// One session row. A `closing` row (its background kill has started) is
+/// drawn struck through and in gray, overriding the status and phase colors.
 fn data_line(
     row: &crate::model::SessionRow,
     widths: &[usize; 12],
     selected: bool,
+    closing: bool,
     now: u64,
 ) -> Line<'static> {
     let base_style = if selected {
@@ -704,6 +728,15 @@ fn data_line(
             render::justify_left(&row.pr, widths[11]),
             base_style,
         ));
+    }
+
+    if closing {
+        let closing_style = Style::default()
+            .fg(Color::DarkGray)
+            .add_modifier(Modifier::CROSSED_OUT);
+        for span in &mut spans {
+            span.style = span.style.patch(closing_style);
+        }
     }
 
     Line::from(spans)
@@ -823,13 +856,13 @@ mod tests {
         let rows = vec![row(1, "alpha", "merged"), row(2, "beta", "unmerged")];
         let app = flat_app(rows);
 
-        let backend = TestBackend::new(120, 10);
+        let backend = TestBackend::new(140, 10);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|f| draw(f, &app)).unwrap();
 
         let text = buffer_text(&terminal);
         assert!(text.contains(
-            "NORMAL — enter:switch | x:kill | o:pr | g:root | t:tiles | 1-9:jump | i:filter | q/esc:quit | [merged]=safe to close"
+            "NORMAL — enter:switch | x:kill | o:pr | r:refresh | g:root | t:tiles | 1-9:jump | i:filter | q/esc:quit | [merged]=safe to close"
         ));
         assert!(text.contains("[N] session >"));
         assert!(text.contains("SESSION"));
@@ -1402,6 +1435,64 @@ mod tests {
         assert_ne!(merged_fg(phased), Some(Color::Green));
     }
 
+    /// Style of the first cell of `name` (the session name) and of its STATUS
+    /// cell, on the frame line showing `name`.
+    fn name_and_status_cells(
+        terminal: &Terminal<TestBackend>,
+        name: &str,
+    ) -> (ratatui::buffer::Cell, ratatui::buffer::Cell) {
+        let buffer = terminal.backend().buffer();
+        (0..buffer.area.height)
+            .find_map(|y| {
+                let line: String = (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect();
+                let name_x = line.find(name)?;
+                let status_x = line.find("merged")?;
+                Some((
+                    buffer[(name_x as u16, y)].clone(),
+                    buffer[(status_x as u16, y)].clone(),
+                ))
+            })
+            .expect("row for name must be on screen")
+    }
+
+    #[test]
+    fn closing_row_is_struck_through_and_gray_in_flat_view() {
+        let mut app = flat_app(vec![row(1, "alpha", "merged"), row(2, "beta", "merged")]);
+        app.mark_closing("alpha".to_string());
+        let mut terminal = Terminal::new(TestBackend::new(120, 10)).unwrap();
+        terminal.draw(|f| draw(f, &app)).unwrap();
+
+        let (name, status) = name_and_status_cells(&terminal, "alpha");
+        for cell in [&name, &status] {
+            assert!(cell.modifier.contains(Modifier::CROSSED_OUT));
+            assert_eq!(cell.fg, Color::DarkGray);
+        }
+
+        let (name, status) = name_and_status_cells(&terminal, "beta");
+        assert!(!name.modifier.contains(Modifier::CROSSED_OUT));
+        assert_eq!(status.fg, Color::Green);
+    }
+
+    #[test]
+    fn closing_row_is_struck_through_and_gray_in_drilled_view() {
+        let mut app = App::new(vec![
+            row_with(1, "sess-a1", "proj-a", "merged", "-"),
+            row_with(2, "sess-a2", "proj-a", "merged", "-"),
+        ]);
+        app.handle_key(Key::Enter);
+        app.mark_closing("sess-a2".to_string());
+        let mut terminal = Terminal::new(TestBackend::new(120, 20)).unwrap();
+        terminal.draw(|f| draw(f, &app)).unwrap();
+
+        let (name, _) = name_and_status_cells(&terminal, "sess-a2");
+        assert!(name.modifier.contains(Modifier::CROSSED_OUT));
+        assert_eq!(name.fg, Color::DarkGray);
+        let (name, _) = name_and_status_cells(&terminal, "sess-a1");
+        assert!(!name.modifier.contains(Modifier::CROSSED_OUT));
+    }
+
     // --- usage header ---
 
     #[test]
@@ -1656,7 +1747,7 @@ mod tests {
     fn tiles_help_line_lists_search_key() {
         assert_eq!(
             TILES_HELP,
-            "TILES — h/l:project | /:search | enter:open | t:flat | g:root | q/esc:quit"
+            "TILES — h/l:project | /:search | enter:open | r:refresh | t:flat | g:root | q/esc:quit"
         );
     }
 
