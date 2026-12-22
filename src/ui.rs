@@ -17,7 +17,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 
 use crate::actions;
@@ -40,6 +40,7 @@ const DRILLED_HELP: &str =
 const INSERT_HELP: &str = "INSERT — type to filter | enter:switch | esc:normal mode";
 const CONFIRM_HELP: &str = "y=kill  any other key=cancel";
 const CONFIRM_REMOVE_HELP: &str = "y=delete  any other key=cancel";
+const FORCE_REMOVE_HELP: &str = "X=delete anyway  C/esc=cancel";
 
 /// Redraw interval keeps the AGE column current between keypresses.
 const AGE_REDRAW_INTERVAL: Duration = Duration::from_secs(5);
@@ -170,10 +171,12 @@ pub fn run(tmux: &Tmux) -> io::Result<()> {
 ///
 /// A worktree removal (`Effect::RemoveWorktree`) runs `worktree::remove` on a
 /// thread and reports through a channel the loop drains on every wake. The
-/// loop polls on the fast interval while any removal is in flight. A
-/// success drops the row. When git refuses a plain remove because the
-/// worktree is dirty, the loop arms the force confirmation. Any other
-/// failure shows in the prompt line. A restore (`Effect::Restore`) starts a
+/// loop polls on the fast interval while any removal is in flight. After a
+/// success the row stays struck through until the next refresh, so rows do
+/// not move while the user marks others. When git refuses a plain remove
+/// because the worktree is dirty, the loop records the refusal and shows
+/// git's reason in the prompt line; the next `x` on that row opens the force
+/// confirmation. Any other failure shows in the prompt line. A restore (`Effect::Restore`) starts a
 /// detached session in the worktree and returns its name, so the caller
 /// switches to it like a plain switch.
 fn event_loop(
@@ -295,9 +298,11 @@ fn event_loop(
 /// forced, and git's outcome.
 type RemoveOutcome = (LinkedWorktree, bool, Result<(), RemoveError>);
 
-/// Applies a finished removal. A refused plain remove of a dirty worktree
-/// arms the force confirmation, unless the user is in another prompt; then
-/// git's reason goes to the prompt line instead.
+/// Applies a finished removal. A refused plain remove of a dirty worktree is
+/// recorded with `App::mark_refused`, and git's reason goes to the prompt
+/// line. It never opens a prompt by itself, because the result can arrive
+/// while the user is pressing other keys, and a prompt would take the next
+/// key.
 fn finish_removal(
     app: &mut App,
     worktree: LinkedWorktree,
@@ -308,11 +313,8 @@ fn finish_removal(
         Ok(()) => app.finish_remove(&worktree.path, true),
         Err(RemoveError::Dirty(reason)) if !force => {
             app.finish_remove(&worktree.path, false);
-            if app.mode() == Mode::Normal {
-                app.arm_force_remove(worktree, reason);
-            } else {
-                app.set_status_message(reason);
-            }
+            app.set_status_message(format!("delete: {reason}; press x again to force"));
+            app.mark_refused(worktree.path, reason);
         }
         Err(RemoveError::Dirty(msg)) | Err(RemoveError::Other(msg)) => {
             app.finish_remove(&worktree.path, false);
@@ -380,11 +382,65 @@ fn draw_at(frame: &mut Frame, app: &App, now: u64) {
     idx += 1;
 
     draw_prompt_line(frame, chunks[idx], app);
+
+    draw_force_remove_popup(frame, area, app);
+}
+
+/// Draws the force-delete popup over the screen when a forced removal is
+/// pending. It names the worktree, shows git's refusal, and spells out the
+/// only two keys the popup accepts, so the user sees why a plain delete did
+/// not happen and what `X` will do.
+fn draw_force_remove_popup(frame: &mut Frame, area: Rect, app: &App) {
+    let Some(pending) = app.pending_remove().filter(|p| p.force) else {
+        return;
+    };
+    let base = worktree_basename(&pending.worktree.path);
+    let reason = if pending.reason.is_empty() {
+        "the worktree has modified or untracked files".to_string()
+    } else {
+        pending.reason.clone()
+    };
+    let lines = [
+        format!("git refused to delete '{base}':"),
+        String::new(),
+        reason,
+        String::new(),
+        "Deleting it anyway runs git worktree remove --force,".to_string(),
+        "and those changes are lost.".to_string(),
+        String::new(),
+        "[X] Delete anyway    [C] Cancel".to_string(),
+    ];
+
+    let width = area.width.saturating_sub(4).min(72);
+    let inner = width.saturating_sub(2).max(1) as usize;
+    let text_rows: usize = lines
+        .iter()
+        .map(|l| l.chars().count().div_ceil(inner).max(1))
+        .sum();
+    let height = (text_rows as u16 + 2).min(area.height);
+    let popup = Rect {
+        x: area.x + (area.width.saturating_sub(width)) / 2,
+        y: area.y + (area.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    };
+
+    let body: Vec<Line> = lines.into_iter().map(Line::from).collect();
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" Worktree has changes ")
+        .border_style(Style::default().fg(Color::Yellow));
+    frame.render_widget(Clear, popup);
+    frame.render_widget(
+        Paragraph::new(body).block(block).wrap(Wrap { trim: false }),
+        popup,
+    );
 }
 
 fn draw_help_line(frame: &mut Frame, area: Rect, app: &App) {
     let text = match app.mode() {
         Mode::ConfirmKill => CONFIRM_HELP,
+        Mode::ConfirmRemove if app.pending_remove().is_some_and(|p| p.force) => FORCE_REMOVE_HELP,
         Mode::ConfirmRemove => CONFIRM_REMOVE_HELP,
         Mode::Insert => INSERT_HELP,
         Mode::TileSearch => TILE_SEARCH_HELP,
@@ -460,11 +516,7 @@ fn confirm_remove_prompt(app: &App) -> String {
     };
     let base = worktree_basename(&pending.worktree.path);
     if pending.force {
-        if pending.reason.is_empty() {
-            format!("Force delete worktree '{base}'?")
-        } else {
-            format!("Force delete worktree '{base}'? {}", pending.reason)
-        }
+        format!("Force delete worktree '{base}'?")
     } else if pending.worktree.missing {
         format!("Clear missing worktree '{base}'?")
     } else {
@@ -2028,6 +2080,37 @@ mod tests {
     }
 
     #[test]
+    fn force_remove_popup_explains_git_refusal_and_keys() {
+        let mut app = app_with_worktrees();
+        app.handle_key(Key::Char('j'));
+        app.mark_refused(
+            std::path::PathBuf::from("/wt/clean-one"),
+            "'/wt/clean-one' contains modified or untracked files, use --force to delete it"
+                .to_string(),
+        );
+        let (_, text) = draw_text(&app);
+        assert!(
+            !text.contains("[X] Delete anyway"),
+            "no popup before x:\n{text}"
+        );
+
+        app.handle_key(Key::Char('x'));
+        let (_, text) = draw_text(&app);
+        assert!(text.contains("Worktree has changes"), "{text}");
+        assert!(
+            text.contains("contains modified or untracked files"),
+            "{text}"
+        );
+        assert!(text.contains("[X] Delete anyway"), "{text}");
+        assert!(text.contains("[C] Cancel"), "{text}");
+        assert!(text.contains(FORCE_REMOVE_HELP), "{text}");
+
+        app.handle_key(Key::Char('c'));
+        let (_, text) = draw_text(&app);
+        assert!(!text.contains("[X] Delete anyway"), "{text}");
+    }
+
+    #[test]
     fn confirm_remove_prompts_render() {
         let mut app = app_with_worktrees();
         app.handle_key(Key::Char('j'));
@@ -2047,13 +2130,20 @@ mod tests {
         );
 
         let mut app = app_with_worktrees();
-        app.arm_force_remove(worktree("/wt/clean-one", false), "has changes".to_string());
+        app.handle_key(Key::Char('j'));
+        app.mark_refused(
+            std::path::PathBuf::from("/wt/clean-one"),
+            "has changes".to_string(),
+        );
+        app.handle_key(Key::Char('x'));
         let (_, text) = draw_text(&app);
         assert!(
-            text.contains("Force delete worktree 'clean-one'? has changes"),
+            text.contains("Force delete worktree 'clean-one'?") && text.contains("has changes"),
             "{text}"
         );
-        app.arm_force_remove(worktree("/wt/clean-one", false), String::new());
+        app.handle_key(Key::Esc);
+        app.mark_refused(std::path::PathBuf::from("/wt/clean-one"), String::new());
+        app.handle_key(Key::Char('x'));
         let (_, text) = draw_text(&app);
         assert!(
             text.contains("Force delete worktree 'clean-one'?"),

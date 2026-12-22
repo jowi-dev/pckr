@@ -152,12 +152,17 @@ directory and switches to it. The session name is the directory name with
 `.` and `:` replaced by `-`, plus a `-2`, `-3`, and so on suffix if a session
 with that name already exists. `x` asks y/N and runs plain
 `git worktree remove`. If git refuses because the worktree has modified or
-untracked files, pckr shows git's reason and asks a second y/N, and `y` runs
-`git worktree remove --force`. This force step applies only to sessionless
+untracked files, pckr shows git's reason on the prompt line and opens no
+prompt by itself, so the keys you are pressing keep working. Press `x` on
+that row again to open a popup that shows git's reason: `X` runs
+`git worktree remove --force` and `C` or `esc` cancels. The popup ignores
+every other key, so a stray `y` cannot force the delete. This force step applies only to sessionless
 rows. Session rows keep the plain remove in the kill flow. `x` on a missing
 worktree runs `git worktree prune` to clear its entry. `enter` on a missing
 worktree does not start a session; pckr shows
 `restore: worktree directory is gone` instead.
+A deleted row stays listed, struck through, until the next refresh (`r`),
+so the rows below it do not move while you mark others.
 
 ## Plugin contract
 
