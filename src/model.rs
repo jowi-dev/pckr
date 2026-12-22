@@ -594,7 +594,6 @@ pub fn build_disk_info(projects: &[(String, PathBuf)], now: u64) -> HashMap<Stri
 /// dir are skipped. This reads files only and runs no git, like
 /// `build_disk_info` (except where `disk::common_dir` falls back to
 /// `git rev-parse`).
-#[allow(dead_code)]
 pub fn build_worktree_info(
     projects: &[(String, PathBuf)],
     jobs: &[StatusJob],

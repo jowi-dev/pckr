@@ -117,7 +117,6 @@ impl Tmux {
 
     /// `tmux new-session -d -s <name> -c <dir>`: starts a detached session
     /// named `name` whose first window opens in `dir`. Best-effort.
-    #[allow(dead_code)]
     pub fn new_session(&self, name: &str, dir: &Path) -> bool {
         self.command()
             .args(["new-session", "-d", "-s", name, "-c"])

@@ -32,7 +32,6 @@ pub enum RemoveError {
 /// `<worktree>/.git`; a relative path is resolved against the admin entry.
 /// This reads files only and never runs git. A missing `worktrees` dir gives
 /// an empty list. `repo` is copied into each result.
-#[allow(dead_code)]
 pub fn linked_worktrees(common_dir: &Path, repo: &Path) -> Vec<LinkedWorktree> {
     let mut found: Vec<LinkedWorktree> = std::fs::read_dir(common_dir.join("worktrees"))
         .map(|entries| {
@@ -68,7 +67,6 @@ pub fn linked_worktrees(common_dir: &Path, repo: &Path) -> Vec<LinkedWorktree> {
 /// Drops the worktrees whose path equals one of `session_paths`, keeping the
 /// input order. Paths are compared after `std::fs::canonicalize`, using the raw
 /// path when canonicalize fails.
-#[allow(dead_code)]
 pub fn sessionless(
     worktrees: Vec<LinkedWorktree>,
     session_paths: &[PathBuf],
@@ -84,7 +82,6 @@ pub fn sessionless(
 /// Builds a tmux session name from the basename of `path`, replacing `.` and
 /// `:` with `-` because tmux rejects them. If the name is already in
 /// `existing`, appends `-2`, `-3`, and so on until the name is free.
-#[allow(dead_code)]
 pub fn session_name_for(path: &Path, existing: &[String]) -> String {
     let base = path
         .file_name()
@@ -104,7 +101,6 @@ pub fn session_name_for(path: &Path, existing: &[String]) -> String {
 /// `Dirty`. Everything else, including the locked-worktree message that says
 /// "use 'remove -f -f'", becomes `Other`. The message is the stderr trimmed,
 /// without a leading "fatal: ".
-#[allow(dead_code)]
 pub fn classify_remove_error(stderr: &str) -> RemoveError {
     let trimmed = stderr.trim();
     let msg = trimmed
@@ -123,7 +119,6 @@ pub fn classify_remove_error(stderr: &str) -> RemoveError {
 /// `--force` when `force` is true), then prunes best-effort. A failed remove
 /// is classified by `classify_remove_error`; a prune failure for a missing
 /// worktree, or git failing to start, is `Other`.
-#[allow(dead_code)]
 pub fn remove(wt: &LinkedWorktree, force: bool) -> Result<(), RemoveError> {
     let git = |args: &[&str]| {
         Command::new("git")
