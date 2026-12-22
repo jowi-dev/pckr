@@ -5,6 +5,7 @@
 //! empty results rather than panicking.
 
 use std::env;
+use std::path::Path;
 use std::process::Command;
 
 /// One row parsed from `tmux list-sessions`.
@@ -109,6 +110,17 @@ impl Tmux {
     pub fn kill_session(&self, session: &str) -> bool {
         self.command()
             .args(["kill-session", "-t", session])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    /// `tmux new-session -d -s <name> -c <dir>`: starts a detached session
+    /// named `name` whose first window opens in `dir`. Best-effort.
+    pub fn new_session(&self, name: &str, dir: &Path) -> bool {
+        self.command()
+            .args(["new-session", "-d", "-s", name, "-c"])
+            .arg(dir)
             .output()
             .map(|o| o.status.success())
             .unwrap_or(false)

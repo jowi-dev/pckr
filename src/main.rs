@@ -14,6 +14,7 @@ mod pr;
 mod render;
 mod tmux;
 mod ui;
+mod worktree;
 
 use std::env;
 use std::path::Path;

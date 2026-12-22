@@ -1557,7 +1557,7 @@ fn tiled_view_drill_in_and_switch() {
         |t| t.contains("SESSIONS —") && t.contains("sess-b1") && t.contains("tiles › proj-bbb"),
     );
     assert!(text.contains(
-        "SESSIONS — j/k:move | enter:switch | x:kill | o:pr | r:refresh | h/esc:back | t:flat | q:quit"
+        "SESSIONS — j/k:move | enter:switch/restore | x:kill/delete | o:pr | r:refresh | h/esc:back | t:flat | q:quit"
     ));
     assert!(text.contains("[T] session >"));
     assert!(
@@ -2518,4 +2518,200 @@ fn list_runs_refresh_hook_before_printing() {
         .find(|l| l.split('\t').next() == Some("session-a"))
         .unwrap_or_else(|| panic!("no row for session-a in:\n{stdout}"));
     assert_eq!(row.split('\t').nth(9), Some("listrunner"), "row: {row}");
+}
+
+/// Adds a linked worktree `name` under `root` for `repo` on a new branch.
+fn add_worktree(repo: &Path, root: &Path, name: &str) -> PathBuf {
+    let path = root.join(name);
+    git(
+        repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            path.to_str().unwrap(),
+            "-b",
+            &format!("br-{name}"),
+        ],
+    );
+    path
+}
+
+/// A main repo `root/proj` with one commit, and a fresh `root`.
+fn worktree_repo(label: &str) -> (PathBuf, PathBuf) {
+    let root = fresh_dir(label);
+    let repo = root.join("proj");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("f.txt"), "x\n").unwrap();
+    git(&repo, &["add", "f.txt"]);
+    git_commit(&repo, "initial");
+    (root, repo)
+}
+
+/// Text of the capture lines that carry the given row tag.
+fn lines_tagged<'a>(text: &'a str, tag: &str) -> Vec<&'a str> {
+    text.lines().filter(|l| l.contains(tag)).collect()
+}
+
+fn worktree_list(repo: &Path) -> String {
+    String::from_utf8_lossy(&git(repo, &["worktree", "list", "--porcelain"]).stdout).to_string()
+}
+
+#[test]
+fn drilled_list_deletes_sessionless_worktrees() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let server = TestServer::new("wtdelete");
+    let (root, repo) = worktree_repo("wtdelete");
+    let wt1 = add_worktree(&repo, &root, "wt-1-session");
+    let wt2 = add_worktree(&repo, &root, "wt-2-clean");
+    let wt3 = add_worktree(&repo, &root, "wt-3-dirty");
+    let wt4 = add_worktree(&repo, &root, "wt-4-missing");
+    std::fs::write(wt3.join("f.txt"), "dirty\n").unwrap();
+    std::fs::write(wt3.join("scratch.txt"), "scratch\n").unwrap();
+    std::fs::remove_dir_all(&wt4).unwrap();
+
+    server.new_session("proj", &repo, &["sleep", "600"]);
+    server.new_session("proj-wt1", &wt1, &["sleep", "600"]);
+    launch_pckr_host(&server, "wtdelete");
+    let host = "zz-pckr-host";
+    let capture = || server.capture_pane(host);
+
+    wait_for(DEFAULT_TIMEOUT, capture, |t| {
+        t.contains("TILES —") && t.contains("proj")
+    });
+    server.send_key(host, "Enter");
+    let text = wait_for(DEFAULT_TIMEOUT, capture, |t| {
+        t.contains("SESSIONS —") && t.contains("wt-4-missing")
+    });
+    let tagged = lines_tagged(&text, "[no session]");
+    assert_eq!(tagged.len(), 2, "two sessionless rows expected:\n{text}");
+    assert!(tagged.iter().any(|l| l.contains("wt-2-clean")));
+    assert!(tagged.iter().any(|l| l.contains("wt-3-dirty")));
+    assert!(
+        !tagged.iter().any(|l| l.contains("wt-1-session")),
+        "worktree with a session must not be a sessionless row:\n{text}"
+    );
+    assert!(
+        !tagged.iter().any(|l| l.contains(repo.to_str().unwrap())),
+        "main checkout must not be a worktree row:\n{text}"
+    );
+    let missing = lines_tagged(&text, "[missing]");
+    assert_eq!(missing.len(), 1);
+    assert!(missing[0].contains("wt-4-missing"));
+
+    // a. Clean worktree: one y.
+    server.send_literal(host, "jj");
+    server.send_literal(host, "x");
+    wait_for(DEFAULT_TIMEOUT, capture, |t| {
+        t.contains("Delete worktree 'wt-2-clean'?")
+    });
+    server.send_literal(host, "y");
+    wait_for(DEFAULT_TIMEOUT, capture, |t| {
+        lines_tagged(t, "[no session]")
+            .iter()
+            .all(|l| !l.contains("wt-2-clean"))
+            && t.contains("wt-3-dirty")
+    });
+    assert!(!wt2.exists(), "clean worktree dir must be gone");
+    assert!(!worktree_list(&repo).contains("wt-2-clean"));
+
+    // b. Dirty worktree: git refuses, second prompt, n keeps it.
+    server.send_literal(host, "x");
+    wait_for(DEFAULT_TIMEOUT, capture, |t| {
+        t.contains("Delete worktree 'wt-3-dirty'?")
+    });
+    server.send_literal(host, "y");
+    wait_for(DEFAULT_TIMEOUT, capture, |t| {
+        t.contains("Force delete worktree 'wt-3-dirty'?") && t.contains("modified or untracked")
+    });
+    server.send_literal(host, "n");
+    wait_for(DEFAULT_TIMEOUT, capture, |t| {
+        !t.contains("Force delete worktree") && t.contains("SESSIONS —")
+    });
+    assert!(wt3.join("scratch.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(wt3.join("f.txt")).unwrap(),
+        "dirty\n"
+    );
+    assert!(worktree_list(&repo).contains("wt-3-dirty"));
+
+    // Now force it with two y presses.
+    server.send_literal(host, "x");
+    wait_for(DEFAULT_TIMEOUT, capture, |t| {
+        t.contains("Delete worktree 'wt-3-dirty'?")
+    });
+    server.send_literal(host, "y");
+    wait_for(DEFAULT_TIMEOUT, capture, |t| {
+        t.contains("Force delete worktree 'wt-3-dirty'?")
+    });
+    server.send_literal(host, "y");
+    wait_for(DEFAULT_TIMEOUT, capture, |t| {
+        lines_tagged(t, "[no session]").is_empty() && t.contains("wt-4-missing")
+    });
+    assert!(
+        !wt3.exists(),
+        "forced delete must remove the dirty worktree"
+    );
+    assert!(!worktree_list(&repo).contains("wt-3-dirty"));
+
+    // c. Missing worktree: clear the admin entry.
+    server.send_literal(host, "x");
+    wait_for(DEFAULT_TIMEOUT, capture, |t| {
+        t.contains("Clear missing worktree 'wt-4-missing'?")
+    });
+    server.send_literal(host, "y");
+    wait_for(DEFAULT_TIMEOUT, capture, |t| !t.contains("[missing]"));
+    assert!(!worktree_list(&repo).contains("wt-4-missing"));
+
+    // The worktree with a session and the main checkout are untouched.
+    assert!(wt1.exists());
+    assert!(worktree_list(&repo).contains("wt-1-session"));
+    assert!(repo.exists());
+}
+
+#[test]
+fn drilled_list_restores_sessionless_worktree_with_collision_free_name() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let server = TestServer::new("wtrestore");
+    let (root, repo) = worktree_repo("wtrestore");
+    let wt5 = add_worktree(&repo, &root, "wt-5.restore");
+
+    server.new_session("proj", &repo, &["sleep", "600"]);
+    // Decoy that already owns the name the restore would pick first.
+    let decoy_dir = fresh_dir("wtrestore-decoy");
+    server.new_session("wt-5-restore", &decoy_dir, &["sleep", "600"]);
+    launch_pckr_host(&server, "wtrestore");
+    let host = "zz-pckr-host";
+    let capture = || server.capture_pane(host);
+
+    wait_for(DEFAULT_TIMEOUT, capture, |t| {
+        t.contains("TILES —") && t.contains("proj")
+    });
+    server.send_key(host, "Enter");
+    wait_for(DEFAULT_TIMEOUT, capture, |t| {
+        t.contains("SESSIONS —") && t.contains("[no session]") && t.contains("wt-5.restore")
+    });
+    server.send_literal(host, "j");
+    server.send_key(host, "Enter");
+
+    wait_for(
+        DEFAULT_TIMEOUT,
+        || server.session_names().join(","),
+        |names| names.split(',').any(|n| n == "wt-5-restore-2"),
+    );
+    let path_of = |name: &str| {
+        let out = server.tmux_ok(&["display-message", "-p", "-t", name, "#{session_path}"]);
+        let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        std::fs::canonicalize(&raw).unwrap_or_else(|_| PathBuf::from(raw))
+    };
+    assert_eq!(
+        path_of("wt-5-restore-2"),
+        std::fs::canonicalize(&wt5).unwrap()
+    );
+    assert_eq!(
+        path_of("wt-5-restore"),
+        std::fs::canonicalize(&decoy_dir).unwrap(),
+        "decoy session must be untouched"
+    );
 }

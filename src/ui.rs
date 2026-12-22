@@ -4,7 +4,8 @@
 
 use std::io::{self, Stdout};
 use std::panic;
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::path::Path;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
@@ -27,6 +28,7 @@ use crate::model::{self, StatusResult};
 use crate::pr;
 use crate::render;
 use crate::tmux::Tmux;
+use crate::worktree::{self, LinkedWorktree, RemoveError};
 
 const NORMAL_HELP: &str = "NORMAL — enter:switch | x:kill | o:pr | r:refresh | g:root | t:tiles | 1-9:jump | i:filter | q/esc:quit | [merged]=safe to close";
 const TILES_HELP: &str =
@@ -34,9 +36,10 @@ const TILES_HELP: &str =
 const TILE_SEARCH_HELP: &str =
     "SEARCH — type to find a project | ←/→:move | enter:open | esc:cancel";
 const DRILLED_HELP: &str =
-    "SESSIONS — j/k:move | enter:switch | x:kill | o:pr | r:refresh | h/esc:back | t:flat | q:quit";
+    "SESSIONS — j/k:move | enter:switch/restore | x:kill/delete | o:pr | r:refresh | h/esc:back | t:flat | q:quit";
 const INSERT_HELP: &str = "INSERT — type to filter | enter:switch | esc:normal mode";
 const CONFIRM_HELP: &str = "y=kill  any other key=cancel";
+const CONFIRM_REMOVE_HELP: &str = "y=delete  any other key=cancel";
 
 /// Redraw interval keeps the AGE column current between keypresses.
 const AGE_REDRAW_INTERVAL: Duration = Duration::from_secs(5);
@@ -97,8 +100,10 @@ fn reload(app: &mut App, tmux: &Tmux) -> (Receiver<StatusResult>, Option<Receive
     let hook_rx = model::spawn_refresh_hook(tmux);
     let (rows, jobs) = model::build_pending_rows(tmux);
     let projects = model::projects_of(&jobs);
+    let worktrees = model::build_worktree_info(&projects, &jobs);
     let status_rx = model::spawn_status_workers(jobs);
     app.set_rows(rows);
+    app.set_worktrees(worktrees);
     app.set_tile_info(model::build_tile_info(tmux));
     app.set_disk_info(model::build_disk_info(&projects, model::now_epoch()));
     app.set_usage(model::read_usage(tmux));
@@ -116,8 +121,10 @@ pub fn run(tmux: &Tmux) -> io::Result<()> {
     let hook_rx = model::spawn_refresh_hook(tmux);
     let (rows, jobs) = model::build_pending_rows(tmux);
     let projects = model::projects_of(&jobs);
+    let worktrees = model::build_worktree_info(&projects, &jobs);
     let status_rx = model::spawn_status_workers(jobs);
     let mut app = App::new(rows);
+    app.set_worktrees(worktrees);
     app.set_tile_info(model::build_tile_info(tmux));
     app.set_disk_info(model::build_disk_info(&projects, model::now_epoch()));
     app.set_usage(model::read_usage(tmux));
@@ -160,6 +167,15 @@ pub fn run(tmux: &Tmux) -> io::Result<()> {
 /// the receiver. It polls on the fast interval while the hook is running. A
 /// refresh replaces it with the receiver from the reload, if the reload
 /// started a hook.
+///
+/// A worktree removal (`Effect::RemoveWorktree`) runs `worktree::remove` on a
+/// thread and reports through a channel the loop drains on every wake. The
+/// loop polls on the fast interval while any removal is in flight. A
+/// success drops the row. When git refuses a plain remove because the
+/// worktree is dirty, the loop arms the force confirmation. Any other
+/// failure shows in the prompt line. A restore (`Effect::Restore`) starts a
+/// detached session in the worktree and returns its name, so the caller
+/// switches to it like a plain switch.
 fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     app: &mut App,
@@ -169,7 +185,13 @@ fn event_loop(
 ) -> io::Result<Option<String>> {
     let mut status_rx = Some(status_rx);
     let mut hook_rx = hook_rx;
+    let (remove_tx, remove_rx) = mpsc::channel::<RemoveOutcome>();
+    let mut removals_in_flight = 0usize;
     loop {
+        while let Ok((worktree, force, result)) = remove_rx.try_recv() {
+            removals_in_flight = removals_in_flight.saturating_sub(1);
+            finish_removal(app, worktree, force, result);
+        }
         if let Some(rx) = &status_rx {
             loop {
                 match rx.try_recv() {
@@ -194,7 +216,7 @@ fn event_loop(
         }
         terminal.draw(|f| draw(f, app))?;
 
-        let interval = if status_rx.is_some() || hook_rx.is_some() {
+        let interval = if status_rx.is_some() || hook_rx.is_some() || removals_in_flight > 0 {
             STATUS_POLL_INTERVAL
         } else {
             AGE_REDRAW_INTERVAL
@@ -247,7 +269,54 @@ fn event_loop(
                 return Ok(None);
             }
             Effect::Quit => return Ok(None),
+            Effect::Restore(path) => {
+                let names: Vec<String> = tmux.list_sessions().into_iter().map(|s| s.name).collect();
+                let name = worktree::session_name_for(&path, &names);
+                if tmux.new_session(&name, &path) {
+                    return Ok(Some(name));
+                }
+                app.set_status_message(format!("restore: cannot start session '{name}'"));
+            }
+            Effect::RemoveWorktree { worktree, force } => {
+                app.mark_removing(worktree.path.clone());
+                removals_in_flight += 1;
+                let tx = remove_tx.clone();
+                std::thread::spawn(move || {
+                    let result = worktree::remove(&worktree, force);
+                    let _ = tx.send((worktree, force, result));
+                });
+            }
             Effect::None => {}
+        }
+    }
+}
+
+/// Result of one background worktree removal: the worktree, whether it was
+/// forced, and git's outcome.
+type RemoveOutcome = (LinkedWorktree, bool, Result<(), RemoveError>);
+
+/// Applies a finished removal. A refused plain remove of a dirty worktree
+/// arms the force confirmation, unless the user is in another prompt; then
+/// git's reason goes to the prompt line instead.
+fn finish_removal(
+    app: &mut App,
+    worktree: LinkedWorktree,
+    force: bool,
+    result: Result<(), RemoveError>,
+) {
+    match result {
+        Ok(()) => app.finish_remove(&worktree.path, true),
+        Err(RemoveError::Dirty(reason)) if !force => {
+            app.finish_remove(&worktree.path, false);
+            if app.mode() == Mode::Normal {
+                app.arm_force_remove(worktree, reason);
+            } else {
+                app.set_status_message(reason);
+            }
+        }
+        Err(RemoveError::Dirty(msg)) | Err(RemoveError::Other(msg)) => {
+            app.finish_remove(&worktree.path, false);
+            app.set_status_message(format!("delete: {msg}"));
         }
     }
 }
@@ -316,6 +385,7 @@ fn draw_at(frame: &mut Frame, app: &App, now: u64) {
 fn draw_help_line(frame: &mut Frame, area: Rect, app: &App) {
     let text = match app.mode() {
         Mode::ConfirmKill => CONFIRM_HELP,
+        Mode::ConfirmRemove => CONFIRM_REMOVE_HELP,
         Mode::Insert => INSERT_HELP,
         Mode::TileSearch => TILE_SEARCH_HELP,
         Mode::Normal => match app.view() {
@@ -330,6 +400,7 @@ fn draw_help_line(frame: &mut Frame, area: Rect, app: &App) {
 fn draw_prompt_line(frame: &mut Frame, area: Rect, app: &App) {
     let text = match app.mode() {
         Mode::ConfirmKill => confirm_kill_prompt(app),
+        Mode::ConfirmRemove => confirm_remove_prompt(app),
         Mode::Insert => format!("[I] filter > {}", app.filter()),
         Mode::TileSearch => format!("[/] search > {}", app.tile_search()),
         Mode::Normal => {
@@ -378,6 +449,65 @@ fn confirm_kill_prompt(app: &App) -> String {
             pending.name, label, pending.reason
         )
     }
+}
+
+/// Builds the confirmation question for the armed pending worktree removal,
+/// e.g. `Delete worktree 'wt-1'?`. A forced removal appends git's reason,
+/// and nothing is appended when the reason is empty.
+fn confirm_remove_prompt(app: &App) -> String {
+    let Some(pending) = app.pending_remove() else {
+        return String::new();
+    };
+    let base = worktree_basename(&pending.worktree.path);
+    if pending.force {
+        if pending.reason.is_empty() {
+            format!("Force delete worktree '{base}'?")
+        } else {
+            format!("Force delete worktree '{base}'? {}", pending.reason)
+        }
+    } else if pending.worktree.missing {
+        format!("Clear missing worktree '{base}'?")
+    } else {
+        format!("Delete worktree '{base}'?")
+    }
+}
+
+fn worktree_basename(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+}
+
+/// One sessionless worktree row: blank index and marker cells, the directory
+/// name under SESSION, a tag, then the full path. Drawn dimmed. A removing
+/// row is also struck through.
+fn worktree_line(
+    wt: &LinkedWorktree,
+    widths: &[usize; 12],
+    selected: bool,
+    removing: bool,
+) -> Line<'static> {
+    let mut style = Style::default().fg(Color::DarkGray);
+    if selected {
+        style = style.add_modifier(Modifier::REVERSED);
+    }
+    if removing {
+        style = style.add_modifier(Modifier::CROSSED_OUT);
+    }
+    let tag = if wt.missing {
+        "[missing]"
+    } else {
+        "[no session]"
+    };
+    let text = format!(
+        "{}  {}  {}  {}  {}",
+        render::justify_right("", widths[0]),
+        render::justify_left("", widths[1]),
+        render::justify_left(&worktree_basename(&wt.path), widths[2]),
+        tag,
+        wt.path.display()
+    );
+    Line::from(Span::styled(text, style))
 }
 
 /// Renders the header (pinned to the first line of `area`) and the data
@@ -621,6 +751,16 @@ fn draw_drilled_list(frame: &mut Frame, area: Rect, app: &App, now: u64) {
             )
         })
         .collect();
+    let session_count = data_lines.len();
+    let mut data_lines = data_lines;
+    for (i, wt) in app.drilled_worktrees().iter().enumerate() {
+        data_lines.push(worktree_line(
+            wt,
+            &widths,
+            drilled_focus && session_count + i == app.drill_selected(),
+            app.is_removing(&wt.path),
+        ));
+    }
 
     let scroll = data_scroll_offset(data_lines.len(), app.drill_selected(), data_area.height);
     frame.render_widget(Paragraph::new(data_lines).scroll((scroll, 0)), data_area);
@@ -1795,5 +1935,129 @@ mod tests {
         assert!(text.contains("projz"), "matching tile missing:\n{text}");
         assert!(!text.contains("projx"), "non-matching tile shown:\n{text}");
         assert!(!text.contains("projy"), "non-matching tile shown:\n{text}");
+    }
+
+    // --- sessionless worktree rows ---
+
+    fn worktree(path: &str, missing: bool) -> crate::worktree::LinkedWorktree {
+        crate::worktree::LinkedWorktree {
+            path: std::path::PathBuf::from(path),
+            repo: std::path::PathBuf::from("/repo/proj-a"),
+            missing,
+        }
+    }
+
+    fn app_with_worktrees() -> App {
+        let mut app = App::new(vec![row_with(1, "sess-a1", "proj-a", "merged", "-")]);
+        let mut info = std::collections::HashMap::new();
+        info.insert(
+            "proj-a".to_string(),
+            vec![
+                worktree("/wt/clean-one", false),
+                worktree("/wt/gone-two", true),
+            ],
+        );
+        app.set_worktrees(info);
+        app.handle_key(Key::Enter);
+        app
+    }
+
+    fn draw_text(app: &App) -> (Terminal<TestBackend>, String) {
+        let mut terminal = Terminal::new(TestBackend::new(120, 20)).unwrap();
+        terminal.draw(|f| draw(f, app)).unwrap();
+        let text = buffer_text(&terminal);
+        (terminal, text)
+    }
+
+    fn cell_of(terminal: &Terminal<TestBackend>, needle: &str) -> ratatui::buffer::Cell {
+        let buffer = terminal.backend().buffer();
+        (0..buffer.area.height)
+            .find_map(|y| {
+                let line: String = (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect();
+                let x = line.find(needle)?;
+                Some(buffer[(x as u16, y)].clone())
+            })
+            .expect("text must be on screen")
+    }
+
+    #[test]
+    fn worktree_rows_render_after_session_rows_dimmed() {
+        let app = app_with_worktrees();
+        let (terminal, text) = draw_text(&app);
+
+        let lines: Vec<&str> = text.lines().collect();
+        let line_of = |needle: &str| {
+            lines
+                .iter()
+                .position(|l| l.contains(needle))
+                .unwrap_or_else(|| panic!("{needle} missing:\n{text}"))
+        };
+        assert!(line_of("sess-a1") < line_of("clean-one"));
+        assert!(line_of("clean-one") < line_of("gone-two"));
+        assert!(lines[line_of("clean-one")].contains("[no session]  /wt/clean-one"));
+        assert!(lines[line_of("gone-two")].contains("[missing]  /wt/gone-two"));
+
+        let cell = cell_of(&terminal, "clean-one");
+        assert_eq!(cell.fg, Color::DarkGray);
+        assert!(!cell.modifier.contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn selected_worktree_row_is_reversed() {
+        let mut app = app_with_worktrees();
+        app.handle_key(Key::Char('j'));
+        let (terminal, _) = draw_text(&app);
+        let cell = cell_of(&terminal, "clean-one");
+        assert!(cell.modifier.contains(Modifier::REVERSED));
+        assert_eq!(cell.fg, Color::DarkGray);
+    }
+
+    #[test]
+    fn removing_worktree_row_is_crossed_out() {
+        let mut app = app_with_worktrees();
+        app.mark_removing(std::path::PathBuf::from("/wt/gone-two"));
+        let (terminal, _) = draw_text(&app);
+        assert!(cell_of(&terminal, "gone-two")
+            .modifier
+            .contains(Modifier::CROSSED_OUT));
+        assert!(!cell_of(&terminal, "clean-one")
+            .modifier
+            .contains(Modifier::CROSSED_OUT));
+    }
+
+    #[test]
+    fn confirm_remove_prompts_render() {
+        let mut app = app_with_worktrees();
+        app.handle_key(Key::Char('j'));
+        app.handle_key(Key::Char('x'));
+        let (_, text) = draw_text(&app);
+        assert!(text.contains("Delete worktree 'clean-one'?"), "{text}");
+        assert!(text.contains(CONFIRM_REMOVE_HELP));
+
+        let mut app = app_with_worktrees();
+        app.handle_key(Key::Char('j'));
+        app.handle_key(Key::Char('j'));
+        app.handle_key(Key::Char('x'));
+        let (_, text) = draw_text(&app);
+        assert!(
+            text.contains("Clear missing worktree 'gone-two'?"),
+            "{text}"
+        );
+
+        let mut app = app_with_worktrees();
+        app.arm_force_remove(worktree("/wt/clean-one", false), "has changes".to_string());
+        let (_, text) = draw_text(&app);
+        assert!(
+            text.contains("Force delete worktree 'clean-one'? has changes"),
+            "{text}"
+        );
+        app.arm_force_remove(worktree("/wt/clean-one", false), String::new());
+        let (_, text) = draw_text(&app);
+        assert!(
+            text.contains("Force delete worktree 'clean-one'?"),
+            "{text}"
+        );
     }
 }
