@@ -2,6 +2,7 @@
 //! shown as extra rows in the tiled view's drilled session list, and the
 //! restore and delete actions on them.
 
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -119,14 +120,18 @@ pub fn classify_remove_error(stderr: &str) -> RemoveError {
 /// `--force` when `force` is true), then prunes best-effort. A failed remove
 /// is classified by `classify_remove_error`; a prune failure for a missing
 /// worktree, or git failing to start, is `Other`.
+///
+/// Each git child runs in its own process group. The popup's tty hangup
+/// signal targets the foreground group, so a removal keeps running when the
+/// user closes the popup mid-remove, instead of leaving a half-deleted
+/// worktree. `actions::spawn_kill` detaches `pckr kill` the same way.
 pub fn remove(wt: &LinkedWorktree, force: bool) -> Result<(), RemoveError> {
-    let git = |args: &[&str]| {
-        Command::new("git")
-            .arg("-C")
-            .arg(&wt.repo)
-            .args(args)
-            .output()
+    let git_cmd = || {
+        let mut cmd = Command::new("git");
+        cmd.process_group(0).arg("-C").arg(&wt.repo);
+        cmd
     };
+    let git = |args: &[&str]| git_cmd().args(args).output();
     if wt.missing {
         return match git(&["worktree", "prune"]) {
             Ok(o) if o.status.success() => Ok(()),
@@ -136,8 +141,8 @@ pub fn remove(wt: &LinkedWorktree, force: bool) -> Result<(), RemoveError> {
             Err(e) => Err(RemoveError::Other(e.to_string())),
         };
     }
-    let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(&wt.repo).args(["worktree", "remove"]);
+    let mut cmd = git_cmd();
+    cmd.args(["worktree", "remove"]);
     if force {
         cmd.arg("--force");
     }
